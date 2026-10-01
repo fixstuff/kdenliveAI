@@ -65,6 +65,7 @@ class Transition;
 class TimelineItemModel;
 class MonitorProxy;
 class KDualAction;
+class McpServer;
 
 class MltErrorEvent : public QEvent
 {
@@ -101,6 +102,19 @@ public:
      * a default new file will be created. */
     void init();
     ~MainWindow() override;
+
+    /** @brief Record --mcp-port= / --no-mcp for the launch about to build this
+     * window. Call before the window is constructed (main.cpp, right after
+     * QCommandLineParser::process()); startMcpServer() (called at the end of
+     * init()) reads it once. portOverride < 0 means "no override, use
+     * Settings"; disabled wins over a port override. */
+    static void setMcpLaunchOverride(bool disabled, int portOverride);
+    /** @brief Start (or restart) the AI control channel (MCP) server per
+     * Settings (ai/mcp_enabled, ai/mcp_port) and the launch override above. */
+    void startMcpServer();
+    /** @brief Apply a changed ai/mcp_* setting without a relaunch. */
+    void restartMcpServer();
+    McpServer *mcpServer() const { return m_mcpServer; }
 
     /** @brief Cache for luma files thumbnails. */
     static QMap<QString, QImage> m_lumacache;
@@ -247,6 +261,10 @@ private:
     void updateDockMenu();
     /** @brief Update the audio thumbnails action icon based on current zoom and toggle state */
     void updateAudioWaveformActionIcon();
+
+    McpServer *m_mcpServer{nullptr};
+    static bool m_mcpDisabledOverride;
+    static int m_mcpPortOverride;
 
     OtioExport *m_otioExport{nullptr};
     OtioImport *m_otioImport{nullptr};

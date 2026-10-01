@@ -6,6 +6,7 @@ SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
 */
 
 #include "core.h"
+#include "mainwindow.h"
 #ifdef CRASH_AUTO_TEST
 #include "logger.hpp"
 #endif
@@ -344,12 +345,24 @@ int main(int argc, char *argv[])
     QCommandLineOption debugOption(QStringLiteral("debug"), i18n("Show some development specific features in the UI, disable all exclude lists for assets."));
     parser.addOption(debugOption);
 
+    QCommandLineOption mcpPortOption(QStringLiteral("mcp-port"),
+                                     i18n("Serve the AI control channel (MCP) on 127.0.0.1:PORT for this launch (default 8395)."),
+                                     QStringLiteral("port"));
+    parser.addOption(mcpPortOption);
+    QCommandLineOption noMcpOption(QStringLiteral("no-mcp"), i18n("Do not serve the AI control channel (MCP) for this launch."));
+    parser.addOption(noMcpOption);
+
     parser.addPositionalArgument(QStringLiteral("file"), i18n("Kdenlive document to open."));
     parser.addPositionalArgument(QStringLiteral("rendering"), i18n("Output file for rendered video."));
 
     // Parse command line
     parser.process(app);
     aboutData.processCommandLine(&parser);
+
+    // Recorded now, read by MainWindow::startMcpServer() once the window is
+    // built (Core::initGUI() constructs it below); this is the one plain
+    // hand-off between the two, no core.* change needed for it.
+    MainWindow::setMcpLaunchOverride(parser.isSet(noMcpOption), parser.isSet(mcpPortOption) ? parser.value(mcpPortOption).toInt() : -1);
 
     QUrl renderUrl;
     QString presetName;

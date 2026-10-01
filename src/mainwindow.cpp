@@ -5,6 +5,7 @@ SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
 */
 
 #include "mainwindow.h"
+#include "ai/mcpserver.h"
 #include "assets/assetpanel.hpp"
 #include "audiomixer/mixermanager.hpp"
 #include "bin/clipcreator.hpp"
@@ -135,6 +136,15 @@ QMap<QString, QStringList> MainWindow::m_lumaFiles;
 KIO::filesize_t m_totalCacheSize = 0;
 int m_totalCacheJobs = 0;
 
+bool MainWindow::m_mcpDisabledOverride = false;
+int MainWindow::m_mcpPortOverride = -1;
+
+void MainWindow::setMcpLaunchOverride(bool disabled, int portOverride)
+{
+    m_mcpDisabledOverride = disabled;
+    m_mcpPortOverride = portOverride;
+}
+
 MainWindow::MainWindow(QWidget *parent)
     : KXmlGuiWindow(parent)
     , m_activeTool(ToolType::SelectTool)
@@ -171,6 +181,57 @@ MainWindow::MainWindow(QWidget *parent)
     }
     mainDockWindow = new KDDockWidgets::QtWidgets::MainWindow(QStringLiteral("KdenliveKDDock"));
     mainDockWindow->setCenterWidgetMargins(QMargins(1, 1, 1, 1));
+}
+
+/**
+    @brief MainWindow::startMcpServer
+    Serve the AI control channel over the Model Context Protocol on
+    127.0.0.1, unless the user turned it off. The saved settings
+    (ai/mcp_enabled, ai/mcp_port) decide; --mcp-port= and --no-mcp
+    (setMcpLaunchOverride(), called from main.cpp before this window was
+    built) override them for one launch. A port that cannot be bound is
+    logged, not fatal — the editor is still an editor without it.
+*/
+void MainWindow::startMcpServer()
+{
+    if (m_mcpDisabledOverride) {
+        qInfo() << "MCP server: not started (--no-mcp)";
+        return;
+    }
+
+    bool enabled = KdenliveSettings::mcp_enabled();
+    int port = KdenliveSettings::mcp_port();
+    if (m_mcpPortOverride >= 0) {
+        port = m_mcpPortOverride;
+        enabled = true;
+    }
+    if (!enabled || port <= 0 || port > 65535) {
+        qInfo() << "MCP server: not started (disabled in settings)";
+        return;
+    }
+
+    if (!m_mcpServer) {
+        m_mcpServer = new McpServer(this);
+    }
+    QString error;
+    if (!m_mcpServer->listen(quint16(port), error)) {
+        qWarning() << "MCP server: cannot listen on 127.0.0.1 port" << port << "-" << error
+                   << "(is another Kdenlive serving it? change ai/mcp_port in Settings)";
+        return;
+    }
+    qInfo() << "MCP server: listening at" << m_mcpServer->url() << "- register with:" << McpServer::claudeRegistrationCommand(quint16(port));
+}
+
+/**
+    @brief MainWindow::restartMcpServer
+    Apply a changed ai/mcp_* setting without a relaunch.
+*/
+void MainWindow::restartMcpServer()
+{
+    if (m_mcpServer) {
+        m_mcpServer->close();
+    }
+    startMcpServer();
 }
 
 void MainWindow::init()
@@ -879,6 +940,10 @@ void MainWindow::init()
         // connect to a custom slot
         connect(tbAction, &QAction::triggered, this, &MainWindow::slotEditToolbars);
     }
+
+    // The AI control channel (MCP): the window (bin, timeline, monitors) is
+    // fully built at this point, which is what the tools act on.
+    startMcpServer();
 }
 
 void MainWindow::finishUiSetup()

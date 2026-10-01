@@ -1,0 +1,184 @@
+# AI control: the built-in MCP server
+
+Kdenlive serves an AI control channel as a [Model Context Protocol](https://modelcontextprotocol.io)
+endpoint from inside the running application. An MCP client on the same
+machine — Claude Code, or anything else that speaks the protocol — connects
+to it and finds every AI command as a tool with a real schema. Calls run on
+the GUI thread against the project the user has open, and every edit lands
+on the project's undo stack.
+
+There is no second process and no gateway. The server is the application.
+
+## Why
+
+The intended workflow: another tool renders each scene with its
+zooms and pans already baked in, so Kdenlive's job through this channel is
+assembly and finishing — join scenes, trim, add music and narration under
+them with levels and fades, add title cards and captions, add transitions,
+render, and look at frames to check the work. The project stays a normal
+`.kdenlive` file a person can open and keep working on by hand; nothing here
+writes raw MLT XML behind the project model's back.
+
+## Connecting
+
+The server starts once the main window is built and listens on
+`http://127.0.0.1:8395/mcp`. Register it with Claude Code once:
+
+```
+claude mcp add --transport http --scope user kdenlive http://127.0.0.1:8395/mcp
+```
+
+Then start Kdenlive and, in Claude Code, `/mcp` shows it connected. When
+Kdenlive is not running the client reports the server as unreachable, which
+is the truth: the tools act on a live editor.
+
+A browser on the same machine can check it is alive at
+`http://127.0.0.1:8395/health`.
+
+## Settings and flags
+
+The keys in the configuration file are `ai/mcp_enabled` (default `true`) and
+`ai/mcp_port` (default `8395`), declared in `src/kdenlivesettings.kcfg`
+(group `ai`) and read through the generated `KdenliveSettings::mcp_enabled()`
+/ `KdenliveSettings::mcp_port()`. There is no settings-dialog page for them
+yet in this v1 — change them by editing the config file (or with
+`kwriteconfig6 --file kdenliverc --group ai --key mcp_enabled false`) and
+restarting, or use the launch flags below.
+
+For one launch, the command line wins:
+
+```
+kdenlive --mcp-port=8396      # serve on another port
+kdenlive --no-mcp             # do not serve
+```
+
+If the port cannot be bound (another Kdenlive is already serving it, or
+something else owns the port) the application logs a warning and runs
+without the server.
+
+## Security
+
+The server binds to the loopback interface only (`QHostAddress::LocalHost`);
+it is never reachable from the network. A request carrying an `Origin`
+header naming any host other than this machine is refused with 403, which
+closes the DNS-rebinding hole a web page could otherwise use. There is no
+authentication beyond that: anything running as you on this computer can
+drive the editor, exactly as it could through the GUI — the same trust
+model as qelectrotechAI's and kicadAI's built-in servers.
+
+## Units: frames, with an optional seconds twin
+
+Every position or duration a tool takes is in **frames** by default —
+`status` / `project_info` report the project's fps for the conversion.
+Wherever a tool takes a frame-valued field named `<x>`, it also accepts
+`<x>_seconds` as an alternative (e.g. `position` / `position_seconds`,
+`duration` / `duration_seconds`, `in_frames` / `in_seconds`). Give one or
+the other, not both.
+
+Clip, track and composition ids are Kdenlive's own internal ids, as returned
+by `timeline_list`, `clip_insert`, `track_add`, etc. They are only valid for
+the project currently open.
+
+## The tools
+
+Ask the server: `tools/list` returns every action with its description and
+JSON Schema. The set, in workflow order:
+
+| Tool | What it does |
+|---|---|
+| `status` | version, whether a project is open, fps/resolution |
+| `capabilities` | this table, as a live schema list |
+| `project_new`, `project_open`, `project_save`, `project_info` | project life cycle. `project_new` takes optional `width`/`height`/`fps` (builds a simplified custom profile — square pixels, progressive, Rec.709 — see Limitations) or an exact profile id; `project_save` without a path uses the project's existing file |
+| `bin_add`, `bin_list`, `bin_add_color`, `bin_add_title` | the project bin. `bin_add` waits for each clip to finish analysis, bounded by `timeout_ms` |
+| `timeline_list` | every track (id, name, audio/video, locked) with its clips (id, bin id, position, in, out, duration, name), plus compositions and guides |
+| `track_add` | add an audio or video track |
+| `clip_insert`, `clip_move`, `clip_cut`, `clip_resize`, `clip_delete` | place and edit clips on the timeline. Each fails cleanly (no half-apply) if the edit would overlap another clip |
+| `effect_list`, `effect_add`, `clip_effects`, `effect_remove` | effects on a timeline clip |
+| `audio_fade`, `clip_volume` | the two edits that matter most for narration/music: Kdenlive's own `fadein`/`fadeout` effects, and the built-in `volume` effect in dB |
+| `composition_add`, `composition_list` | transitions/compositions (dissolve, wipe, ...). `b_track` is where it is planted; `a_track` (optional) is the background it composites against — omitted, Kdenlive picks its own automatic choice |
+| `guide_add` | a marker on the timeline |
+| `subtitle_add`, `subtitle_list` | the subtitle track |
+| `monitor_seek`, `frame_screenshot` | move the project monitor's playhead, and render a frame there through MLT (not a screen grab — works on a hidden display) as a PNG |
+| `render_presets`, `render_start`, `render_status` | render to a file via `kdenlive_render`, the same subprocess `--render` on the command line uses; poll a job by id |
+| `undo`, `redo`, `undo_history` | the project's one undo stack |
+| `batch` | run many commands in one call, in order; stops at the first failure |
+
+### `batch`
+
+Run many commands in one call: `{"commands": [{"action": "clip_insert", ...}, ...], "keep_going": false}`.
+The reply carries one `{ok, result|error}` per command. A batch cannot
+nest. Use this for anything beyond a couple of edits — a real assembly pass
+is dozens of calls, and batching keeps it one round trip.
+
+### Undoing
+
+`undo`, `redo` and `undo_history` drive the project's one undo stack — the
+same one Ctrl+Z uses. `undo_history` lists every entry's text and whether it
+is currently undone, so a build pass gone wrong can be walked back precisely.
+
+## Limitations in this v1
+
+- **`project_new`**'s `width`/`height`/`fps` path builds a deliberately
+  simplified custom profile — square pixels (sar 1:1), progressive, Rec.709
+  — via `ProfileParam` + `ProfileRepository::saveProfile()`, the same
+  mechanism the Project Settings dialog's "Custom" profile uses. Interlaced
+  or non-square-pixel profiles still need Project Settings by hand, same as
+  today; give `profile` (an exact Kdenlive profile id) instead when one of
+  those is needed.
+- **`composition_add`**'s `a_track` goes through
+  `TimelineFunctions::setCompositionATrack()`, which takes a track
+  *position* (row from the bottom), not a track id — converted with
+  `TimelineModel::getTrackPosition()`. Omitting `a_track` leaves Kdenlive's
+  own automatic choice in place (the next video track down), exactly like a
+  freshly-dropped composition in the timeline UI.
+- **`timeline_list`** does not report a track's mute state. `TrackModel`'s
+  `isMute()` is only reachable through `TimelineModel`'s own friend list,
+  and there is no public `TimelineModel` wrapper for it (there is one for
+  `locked`, `trackIsLocked()`, which is used). Muting a track from this
+  channel is not implemented at all for the same reason. (Needs a
+  change to `src/timeline2/model/` to add one.)
+- **`render_status`** progress is coarse: `running` / `done`, an exit code,
+  and `progress` is `-1` (unknown) while running and `100` once the job has
+  actually finished and the output file exists. `kdenlive_render`'s own
+  frame-accurate progress reports back to this process over D-Bus
+  (`MainWindow::setRenderingProgress`, see `renderer/renderjob.cpp`) — the
+  same channel that drives the Render dialog's progress bar — but that
+  signal carries no job id, so wiring it into a per-job `render_status`
+  poll cleanly is future work; watching the subprocess's own exit is exact
+  and is what this tool's caller actually needs (`done`/`success`/`output`).
+- **`bin_add`** adds files one at a time through `ClipCreator::createClipFromFile`
+  rather than `ClipCreator::createClipsFromList`, specifically to avoid that
+  function's `KMessageBox` popup on a duplicate path — a blocking dialog is
+  the wrong failure mode for an unattended AI channel. A path already in the
+  bin is instead added again as a second clip.
+- **Effect/fade/volume parameter edits land on the undo stack via
+  `AssetCommand`** (`assets/model/assetcommand.hpp`), the same QUndoCommand
+  the effect stack panel's own widgets push — not
+  `AssetParameterModel::setParameter()` directly, which only mutates and
+  pushes nothing. `effect_add`'s `params`, `audio_fade`'s fade lengths and
+  `clip_volume`'s dB are all wrapped this way (`setParameterUndoable()` in
+  `aicommands.cpp`); adding the fadein/fadeout/volume *effect itself* the
+  first time is undoable separately, through `EffectStackModel`'s own
+  `appendEffectWithUndo`/`addClipEffect`.
+- **No settings-dialog page yet** for `ai/mcp_enabled` / `ai/mcp_port` (see
+  Settings and flags above) — change them by editing the config file or
+  with the launch flags.
+
+## Where it lives
+
+- `src/ai/mcpprotocol.{h,cpp}` — HTTP and JSON-RPC, no sockets, no
+  application; transport-free (same design as qelectrotechAI's
+  `mcpprotocol.*`)
+- `src/ai/mcpserver.{h,cpp}` — the `QTcpServer` that binds the protocol to
+  real sockets, on the GUI thread, loopback only
+- `src/ai/aicommands.{h,cpp}` — the commands, the tool table (`toolSpecs()`)
+  and the dispatch (`execute()`)
+- `src/mainwindow.{h,cpp}` — `startMcpServer()` / `restartMcpServer()`, and
+  the one call to `startMcpServer()` at the end of `MainWindow::init()`
+- `src/main.cpp` — `--mcp-port=` / `--no-mcp`, recorded via
+  `MainWindow::setMcpLaunchOverride()` before the window is built
+- `src/kdenlivesettings.kcfg` (group `ai`) — `mcp_enabled`, `mcp_port`
+- `tests/mcp/e2e.py` — drives a running Kdenlive through the real protocol:
+  build a project, assemble a timeline, cut/move/delete, fades and volume,
+  a composition, a title and a subtitle, screenshots, a render, undo/redo,
+  save and reopen

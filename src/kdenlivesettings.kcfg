@@ -1664,4 +1664,14 @@
       <default>true</default>
     </entry>
     </group>
+  <group name="ai">
+    <entry name="mcp_enabled" type="Bool">
+      <label>Serve the AI control channel (Model Context Protocol) on the loopback interface.</label>
+      <default>true</default>
+    </entry>
+    <entry name="mcp_port" type="Int">
+      <label>Port for the AI control channel (Model Context Protocol) server.</label>
+      <default>8395</default>
+    </entry>
+  </group>
 </kcfg>
