@@ -155,11 +155,25 @@ is currently undone, so a build pass gone wrong can be walked back precisely.
   `AssetCommand`** (`assets/model/assetcommand.hpp`), the same QUndoCommand
   the effect stack panel's own widgets push — not
   `AssetParameterModel::setParameter()` directly, which only mutates and
-  pushes nothing. `effect_add`'s `params`, `audio_fade`'s fade lengths and
-  `clip_volume`'s dB are all wrapped this way (`setParameterUndoable()` in
-  `aicommands.cpp`); adding the fadein/fadeout/volume *effect itself* the
-  first time is undoable separately, through `EffectStackModel`'s own
+  pushes nothing. `effect_add`'s `params` and `clip_volume`'s dB are
+  wrapped this way (`setParameterUndoable()` in `aicommands.cpp`); adding
+  the fadein/fadeout/volume *effect itself* the first time is undoable
+  separately, through `EffectStackModel`'s own
   `appendEffectWithUndo`/`addClipEffect`.
+- **`audio_fade` lengths go through `TimelineModel::adjustEffectLength`**,
+  the call the timeline's own fade handles make, so a fade lands in the
+  clip's own frame range and leaves an "Adjust Fade" undo entry. It reports
+  the lengths the model actually holds (clamped to the clip).
+- **`bin_add_title` fonts must be installed.** A font that does not resolve
+  to itself is what Kdenlive's document checker flags on open, and that
+  check opens a modal dialog. So the default font is the system UI font as
+  it resolves, and a `style.font` that is not installed is refused.
+- **`project_open` still blocks on Kdenlive's "missing items" dialog** when
+  the project references something that is not there (a moved media file,
+  a missing font or image). Nothing can click it, so the call times out and
+  the project does not open. Making the open non-interactive means changing
+  Kdenlive's own loader (`src/doc/kdenlivedoc.cpp` decides between the
+  dialog and a log-only path), which is outside `src/ai/`.
 - **No settings-dialog page yet** for `ai/mcp_enabled` / `ai/mcp_port` (see
   Settings and flags above) — change them by editing the config file or
   with the launch flags.
@@ -180,5 +194,8 @@ is currently undone, so a build pass gone wrong can be walked back precisely.
 - `src/kdenlivesettings.kcfg` (group `ai`) — `mcp_enabled`, `mcp_port`
 - `tests/mcp/e2e.py` — drives a running Kdenlive through the real protocol:
   build a project, assemble a timeline, cut/move/delete, fades and volume,
-  a composition, a title and a subtitle, screenshots, a render, undo/redo,
-  save and reopen
+  a composition, a title and a subtitle, screenshots, a render (with its
+  audio levels measured, not just its streams), undo/redo, save and reopen
+- `tests/mcp/run_headless.sh WORKDIR` — the only way to run it: against
+  the installed build, fully headless (private D-Bus, virtual X, no
+  Wayland, private config). Install first with `ninja -C build install`.

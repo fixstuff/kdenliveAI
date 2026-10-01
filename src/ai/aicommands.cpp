@@ -45,6 +45,9 @@ SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
 #include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
+#include <QFont>
+#include <QFontDatabase>
+#include <QFontInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QProcess>
@@ -389,6 +392,10 @@ bool AiCommands::cmdProjectNew(const QJsonObject &command, QJsonObject &result, 
     // retry (with the event loop pumped, so a finishing task can clear
     // hasRunningTask()) until that is true or a bound is hit, rather than
     // report success for a no-op.
+    //
+    // "Empty" ignores sequence clips: since Kdenlive 24 every timeline is
+    // itself a bin clip (ClipType::Timeline), so a brand-new project's bin
+    // always holds one, and counting it made this fail on every fresh start.
     auto attemptNewFile = [&]() {
         if (!profile.isEmpty()) {
             pm->newFile(profile, false);
@@ -398,7 +405,16 @@ bool AiCommands::cmdProjectNew(const QJsonObject &command, QJsonObject &result, 
     };
     auto binIsEmpty = [&]() {
         std::shared_ptr<ProjectItemModel> model = pCore->projectItemModel();
-        return model && model->getAllClipIds().empty();
+        if (!model) {
+            return false;
+        }
+        for (const QString &id : model->getAllClipIds()) {
+            std::shared_ptr<ProjectClip> clip = model->getClipByBinID(id);
+            if (clip && clip->clipType() != ClipType::Timeline) {
+                return false;
+            }
+        }
+        return true;
     };
     attemptNewFile();
     if (!binIsEmpty()) {
@@ -657,7 +673,25 @@ bool AiCommands::cmdBinAddTitle(const QJsonObject &command, QJsonObject &result,
     const QSize frameSize = pCore->getCurrentFrameSize();
     const int fontSize = style.value(QStringLiteral("font_size")).toInt(64);
     const QString fontColor = style.value(QStringLiteral("color")).toString(QStringLiteral("255,255,255,255"));
-    const QString fontFamily = style.value(QStringLiteral("font")).toString(QStringLiteral("Sans"));
+    // The font must resolve to itself, the same test DocumentChecker applies
+    // on open (QFontInfo(QFont(name)).family() == name, documentchecker.cpp).
+    // A font that does not — the old hard-coded default "Sans" on a box that
+    // only aliases it to "Noto Sans" — makes every later project_open stop
+    // on the modal "missing items" dialog, which an unattended channel can
+    // never click (seen 2026-10-01). So the default is the system UI font as
+    // it actually resolves, and a named font that is not installed is refused.
+    QString fontFamily;
+    if (style.contains(QStringLiteral("font"))) {
+        fontFamily = style.value(QStringLiteral("font")).toString();
+        const QString resolved = QFontInfo(QFont(fontFamily)).family();
+        if (resolved != fontFamily) {
+            error = QStringLiteral("font not installed: ") + fontFamily + QStringLiteral(" (it would fall back to \"") + resolved +
+                    QStringLiteral("\")");
+            return false;
+        }
+    } else {
+        fontFamily = QFontInfo(QFontDatabase::systemFont(QFontDatabase::GeneralFont)).family();
+    }
     const int textWidth = qMax(100, frameSize.width() - 160);
     const int x = (frameSize.width() - textWidth) / 2;
     const int y = (frameSize.height() - fontSize) / 2;
@@ -1099,31 +1133,41 @@ bool AiCommands::cmdAudioFade(const QJsonObject &command, QJsonObject &result, Q
     // their availability is judged the only way that is actually true here:
     // by whether the stack has one afterwards, not by a repository lookup
     // first.
-    if (fadeIn > 0) {
-        if (!stack->hasBuiltInEffect(QStringLiteral("fadein"))) {
-            timeline->addClipEffect(clipId, QStringLiteral("fadein"));
+    //
+    // The length is then set through TimelineModel::adjustEffectLength —
+    // the call the timeline's own fade handles make (TimelineController::
+    // adjustFade). It places the filter in the clip's own frame range
+    // (fade-in from the clip's in point, fade-out ending at its last frame)
+    // and pushes an "Adjust Fade" undo entry. Setting the filter's "in"/"out"
+    // parameters directly got this wrong: a fade-out "in" of -N is not
+    // relative to the end, it pinned the fade-out to frame 0, so a 1 s fade
+    // ran over the whole clip (seen 2026-10-01 as narration fading from the
+    // first second).
+    auto applyFade = [&](const QString &effectId, bool fromStart, int length) {
+        if (!stack->hasBuiltInEffect(effectId)) {
+            timeline->addClipEffect(clipId, effectId);
         }
-        std::shared_ptr<AssetParameterModel> asset = stack->getAssetModelById(QStringLiteral("fadein"));
-        if (!asset) {
-            error = QStringLiteral("fadein effect is not available");
+        if (!stack->getAssetModelById(effectId)) {
+            error = effectId + QStringLiteral(" effect is not available");
             return false;
         }
-        setParameterUndoable(asset, QStringLiteral("out"), QString::number(fadeIn));
+        // A fresh fade starts at its default length, which is > 0, so the
+        // adjustment always records an undo step that restores it.
+        const int current = stack->getFadePosition(fromStart);
+        timeline->adjustEffectLength(clipId, effectId, length, qMax(current, 1));
+        return true;
+    };
+    if (fadeIn > 0 && !applyFade(QStringLiteral("fadein"), true, fadeIn)) {
+        return false;
     }
-    if (fadeOut > 0) {
-        if (!stack->hasBuiltInEffect(QStringLiteral("fadeout"))) {
-            timeline->addClipEffect(clipId, QStringLiteral("fadeout"));
-        }
-        std::shared_ptr<AssetParameterModel> asset = stack->getAssetModelById(QStringLiteral("fadeout"));
-        if (!asset) {
-            error = QStringLiteral("fadeout effect is not available");
-            return false;
-        }
-        setParameterUndoable(asset, QStringLiteral("in"), QString::number(-fadeOut));
+    if (fadeOut > 0 && !applyFade(QStringLiteral("fadeout"), false, fadeOut)) {
+        return false;
     }
+    // Report what the model now holds, not what was asked for: the length
+    // is clamped to the clip's duration.
     result[QStringLiteral("clip_id")] = clipId;
-    result[QStringLiteral("fade_in")] = fadeIn;
-    result[QStringLiteral("fade_out")] = fadeOut;
+    result[QStringLiteral("fade_in")] = stack->getFadePosition(true);
+    result[QStringLiteral("fade_out")] = stack->getFadePosition(false);
     return true;
 }
 
@@ -1218,14 +1262,26 @@ bool AiCommands::cmdCompositionAdd(const QJsonObject &command, QJsonObject &resu
     // chosen luma file on the "resource" property instead
     // (timelinecontroller.cpp:697-700). This replicates that mapping rather
     // than trusting a plain exists() check.
+    //
+    // Whatever id finally goes to the model MUST be registered in
+    // TransitionsRepository: CompositionModel looks it up with
+    // unordered_map::at(), so an unregistered id throws std::out_of_range
+    // and takes the whole application down. "dissolve", "wipe", "composite"
+    // and "slide" are registered from Kdenlive's own data/transitions/*.xml,
+    // which only exist once Kdenlive is installed — an uninstalled build
+    // tree has none of them (seen 2026-10-01: composition_add "dissolve"
+    // aborted the app). Refuse instead of crashing.
     QString type = requestedType;
     std::unique_ptr<Mlt::Properties> transProps = std::make_unique<Mlt::Properties>();
     if (TransitionsRepository::get()->isLuma(requestedType)) {
         transProps->set("resource", requestedType.toUtf8().constData());
         type = QStringLiteral("dissolve");
-    } else if (!TransitionsRepository::get()->exists(type) && type != QLatin1String("dissolve") && type != QLatin1String("composite") &&
-               type != QLatin1String("wipe") && type != QLatin1String("slide")) {
+    }
+    if (!TransitionsRepository::get()->exists(type)) {
         error = QStringLiteral("unknown composition type: ") + requestedType;
+        if (type != requestedType) {
+            error += QStringLiteral(" (needs \"") + type + QStringLiteral("\", which is not registered — is Kdenlive's data installed?)");
+        }
         return false;
     }
     // b_track is where the composition is planted (Kdenlive's own "which

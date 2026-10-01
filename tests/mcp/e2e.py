@@ -171,12 +171,26 @@ class Report:
         return self.failed == 0
 
 
+def band_level(ffmpeg, path, start, freq, length=0.4):
+    """Mean level in dB of a narrow band around freq, over [start, start+length)."""
+    out = subprocess.run(
+        [ffmpeg, "-nostdin", "-ss", str(start), "-t", str(length), "-i", path,
+         "-af", f"bandpass=f={freq}:width_type=q:w=30,volumedetect", "-f", "null", "-"],
+        capture_output=True, text=True, timeout=30, check=True,
+    ).stderr
+    for line in out.splitlines():
+        if "mean_volume:" in line:
+            return float(line.split("mean_volume:")[1].split()[0])
+    raise RuntimeError(f"no level measured at {start}s")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--url", default="http://127.0.0.1:8395/mcp")
     ap.add_argument("--media-dir", required=True)
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--ffprobe", default="ffprobe")
+    ap.add_argument("--ffmpeg", default="ffmpeg")
     args = ap.parse_args()
 
     media = Path(args.media_dir)
@@ -259,8 +273,9 @@ def main():
 
     try:
         listing = c.call("bin_list")
-        clips = listing.get("clips", [])
-        r.check("2. bin_list reflects the 3 clips", len(clips) == 3, f"{len(clips)} clips")
+        # The timeline itself is a bin clip ("sequence") since Kdenlive 24.
+        clips = [cl for cl in listing.get("clips", []) if cl.get("type") != "sequence"]
+        r.check("2. bin_list reflects the 3 clips", len(clips) == 3, f"{len(clips)} media clips")
     except Exception as e:  # noqa: BLE001
         r.bad("2. bin_list", str(e))
 
@@ -470,6 +485,21 @@ def main():
             r.check("10. rendered file has a plausible duration", duration > 1.0, f"{duration}s")
         except Exception as e:  # noqa: BLE001
             r.bad("10. ffprobe", str(e))
+
+        # A stream existing is not sound being right. The narration (220 Hz,
+        # 0-10 s, 1 s fades) must hold one level mid-clip and drop only in
+        # its last second. A fade-out pinned to the clip's start instead
+        # fades it the whole way down (the 2026-10-01 bug: 3.5 s and 7 s
+        # differed by ~6 dB).
+        try:
+            l_early = band_level(args.ffmpeg, render_path, 3.5, 220)
+            l_late = band_level(args.ffmpeg, render_path, 7.0, 220)
+            l_tail = band_level(args.ffmpeg, render_path, 9.6, 220)
+            print("narration 220 Hz dB:", json.dumps({"3.5s": l_early, "7s": l_late, "9.6s": l_tail}))
+            r.check("10. narration level steady mid-clip", abs(l_early - l_late) < 2.0, f"{l_early} vs {l_late} dB")
+            r.check("10. narration fades out at its end", l_tail < l_late - 6.0, f"{l_tail} vs {l_late} dB")
+        except Exception as e:  # noqa: BLE001
+            r.bad("10. narration level", str(e))
     else:
         r.bad("10. ffprobe", "skipped: render did not complete")
 
