@@ -10,6 +10,9 @@ SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
 #include <QByteArray>
 #include <QHash>
 #include <QObject>
+#include <QPointer>
+#include <QQueue>
+#include <QTcpSocket>
 
 class QTcpServer;
 class QTcpSocket;
@@ -56,13 +59,27 @@ private Q_SLOTS:
 
 private:
     void processBuffer(QTcpSocket *socket);
-    void handleRequest(QTcpSocket *socket, const McpProtocol::HttpRequest &request);
+    void schedulePump();
+    void pump();
     void respond(QTcpSocket *socket, const McpProtocol::HttpResponse &response);
+
+    struct Pending
+    {
+        QPointer<QTcpSocket> socket;
+        McpProtocol::HttpRequest request;
+    };
 
     QTcpServer *m_server;
     McpProtocol m_protocol;
     QHash<QTcpSocket *, QByteArray> m_buffers;
-    /// A request has been queued for this socket and not answered yet; the
-    /// next pipelined request waits its turn.
+    /// A request from this socket is queued or running and not answered yet;
+    /// the socket's next pipelined request waits its turn.
     QHash<QTcpSocket *, bool> m_busy;
+    /// Every complete request, from every connection, in arrival order.
+    /// Commands run one at a time from here: a command that pumps the event
+    /// loop (project_open, bin_add, ...) must never have another command run
+    /// inside it, whichever socket that one came in on.
+    QQueue<Pending> m_queue;
+    bool m_running{false};
+    bool m_pumpScheduled{false};
 };

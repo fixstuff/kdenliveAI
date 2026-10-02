@@ -38,9 +38,16 @@ QString instructions()
         "tools; they are only valid for the project currently open. Use batch "
         "for anything more than a few commands. A tool that fails returns "
         "isError with the reason and changes nothing — it does not half-apply. "
+        "A batch is the exception: commands before the failing one stay "
+        "applied (its results say which), so undo them if needed. "
+        "project_new and project_open refuse while the open project has "
+        "unsaved changes: save first, or pass discard_changes. "
         "After a batch of edits, call frame_screenshot to look at the result "
         "before telling the user it is done.");
 }
+
+// Headers are capped at 64 KiB by McpProtocol::parseRequest.
+const int max_buffered_header_bytes = 64 * 1024;
 
 } // namespace
 
@@ -128,6 +135,19 @@ void McpServer::onReadyRead()
         return;
     }
     m_buffers[socket] += socket->readAll();
+    // processBuffer() leaves a busy socket's buffer alone, so the protocol's
+    // own size checks do not run while its previous request is in flight.
+    // Bound it here: no single legal request is larger than this.
+    if (m_buffers[socket].size() > McpProtocol::max_body_bytes + max_buffered_header_bytes) {
+        McpProtocol::HttpResponse response;
+        response.status = 413;
+        response.content_type = QStringLiteral("text/plain");
+        response.body = QByteArrayLiteral("too much data buffered on this connection\n");
+        response.close = true;
+        m_buffers[socket].clear();
+        respond(socket, response);
+        return;
+    }
     processBuffer(socket);
 }
 
@@ -176,33 +196,71 @@ void McpServer::processBuffer(QTcpSocket *socket)
         break;
     }
 
-    // The request runs from the event loop, not from inside this socket's
-    // readyRead emission. A command that spins a nested event loop (a
-    // dialog, a long load) would otherwise re-enter the socket machinery
-    // under this very handler.
     m_busy[socket] = true;
-    QPointer<QTcpSocket> guard(socket);
+    m_queue.enqueue({QPointer<QTcpSocket>(socket), request});
+    schedulePump();
+}
+
+/**
+    @brief McpServer::schedulePump
+    Run the queue from the event loop, not from inside a socket's readyRead
+    emission (a command that spins a nested event loop would otherwise
+    re-enter the socket machinery under that very handler).
+*/
+void McpServer::schedulePump()
+{
+    if (m_pumpScheduled) {
+        return;
+    }
+    m_pumpScheduled = true;
     QMetaObject::invokeMethod(
         this,
-        [this, guard, request]() {
-            if (!guard) {
-                return;
-            }
-            handleRequest(guard.data(), request);
+        [this]() {
+            m_pumpScheduled = false;
+            pump();
         },
         Qt::QueuedConnection);
 }
 
-void McpServer::handleRequest(QTcpSocket *socket, const McpProtocol::HttpRequest &request)
+/**
+    @brief McpServer::pump
+    Run the next queued request, one at a time across ALL connections.
+    Several commands pump the event loop while they wait (project_new's
+    settle, project_open's load, bin_add's analysis wait, a modal dialog).
+    A request arriving on another socket during that pump only reaches
+    processBuffer(), which queues it; this function sees m_running and
+    returns, so no command ever runs inside another.
+*/
+void McpServer::pump()
 {
-    const McpProtocol::HttpResponse response = m_protocol.handle(request);
-    if (!m_buffers.contains(socket)) {
-        return; // the client went away while the command ran
+    if (m_running) {
+        return;
     }
-    m_busy[socket] = false;
-    respond(socket, response);
-    if (!response.close) {
-        processBuffer(socket);
+    while (!m_queue.isEmpty()) {
+        Pending next = m_queue.dequeue();
+        if (!next.socket) {
+            continue; // the client went away while its request waited
+        }
+        m_running = true;
+        const McpProtocol::HttpResponse response = m_protocol.handle(next.request);
+        m_running = false;
+        // Re-check after the command: the client may have dropped the
+        // connection while it ran. The QPointer, not the raw address, is
+        // what says this is still the same socket: a freed socket's address
+        // can be reused by a new connection, which must not get this answer.
+        QTcpSocket *socket = next.socket.data();
+        if (socket && m_buffers.contains(socket)) {
+            m_busy[socket] = false;
+            respond(socket, response);
+            if (!response.close) {
+                processBuffer(socket);
+            }
+        }
+        // One command per event-loop turn, so sockets get serviced between.
+        if (!m_queue.isEmpty()) {
+            schedulePump();
+        }
+        return;
     }
 }
 

@@ -184,6 +184,168 @@ def band_level(ffmpeg, path, start, freq, length=0.4):
     raise RuntimeError(f"no level measured at {start}s")
 
 
+def expect_error(r, name, fn, must_contain=""):
+    """fn() must raise ToolError (and mention must_contain); returns the error text or None."""
+    try:
+        fn()
+    except ToolError as e:
+        r.check(name, must_contain.lower() in e.text.lower(), e.text[:160])
+        return e.text
+    except Exception as e:  # noqa: BLE001
+        r.bad(name, f"unexpected exception: {e}")
+        return None
+    r.bad(name, "expected a tool error, got success")
+    return None
+
+
+def media_count(c):
+    return sum(1 for cl in c.call("bin_list")["clips"] if cl.get("type") != "sequence")
+
+
+def review_checks(c, r, args, clip1, clip2, project_path, fps):
+    tl = c.call("timeline_list")
+    video_tracks = [t for t in tl["tracks"] if not t["audio"]]
+    audio_tracks = [t for t in tl["tracks"] if t["audio"]]
+    video_clip = next((cl for t in video_tracks for cl in t["clips"]), None)
+
+    # #1 bin_add: a bad path late in the list adds nothing; the ready
+    # callbacks outlive a timeout without corrupting anything.
+    before = media_count(c)
+    expect_error(r, "13. bin_add with a bad second path fails", lambda: c.call("bin_add", {"paths": [clip1, "/nonexistent/x.mp4"]}), "no such file")
+    r.check("13. ... and adds nothing", media_count(c) == before, f"{before} -> {media_count(c)}")
+    try:
+        c.call("bin_add", {"paths": [clip2], "timeout_ms": 0})
+        c.call("bin_add_color", {"color": "#336699", "duration": 25})
+        time.sleep(3)  # the ready callbacks fire now, after both calls returned
+        for _ in range(5):
+            c.call("status")
+        r.ok("13. bin_add timeout_ms=0 + bin_add_color: callbacks after return are harmless")
+    except Exception as e:  # noqa: BLE001
+        r.bad("13. late ready callbacks", str(e))
+
+    # #8 unsaved changes: refused, not a modal "Save changes?" box.
+    expect_error(r, "13. project_new with unsaved changes is refused", lambda: c.call("project_new"), "unsaved")
+    expect_error(r, "13. project_open of a media file is refused", lambda: c.call("project_open", {"path": clip1}), "not a kdenlive project")
+
+    # #4 composition a_track: lands on the track asked for; a bad one inserts nothing.
+    try:
+        upper = c.call("track_add", {"kind": "video", "name": "Upper"})["track_id"]
+        lower = next(t["id"] for t in c.call("timeline_list")["tracks"] if not t["audio"] and t["id"] != upper)
+        n_before = len(c.call("timeline_list")["compositions"])
+        comp = c.call("composition_add", {"type": "dissolve", "b_track": upper, "a_track": lower, "position": 2000, "duration": 10})
+        row = next(x for x in c.call("timeline_list")["compositions"] if x["id"] == comp["composition_id"])
+        r.check("13. composition_add a_track lands on that track", row.get("a_track") == lower, f"asked {lower}, got {row.get('a_track')}")
+        expect_error(r, "13. composition_add a_track above b_track is refused",
+                     lambda: c.call("composition_add", {"b_track": lower, "a_track": upper, "position": 2100, "duration": 10}), "below")
+        r.check("13. ... and inserts nothing", len(c.call("timeline_list")["compositions"]) == n_before + 1)
+    except Exception as e:  # noqa: BLE001
+        r.bad("13. composition a_track", str(e))
+
+    # #5 subtitles: overlap and a missing layer are errors, not false successes.
+    try:
+        c.call("subtitle_add", {"start": 1000, "end": 1030, "text": "one"})
+        n = len(c.call("subtitle_list")["subtitles"])
+        expect_error(r, "13. overlapping subtitle is refused", lambda: c.call("subtitle_add", {"start": 1010, "end": 1040, "text": "two"}), "already covers")
+        expect_error(r, "13. subtitle on a missing layer is refused", lambda: c.call("subtitle_add", {"start": 1100, "end": 1110, "text": "x", "layer": 7}), "layer")
+        r.check("13. ... and neither was added", len(c.call("subtitle_list")["subtitles"]) == n)
+    except Exception as e:  # noqa: BLE001
+        r.bad("13. subtitles", str(e))
+
+    # #6 effects: one clip only, exact row, refusals are errors.
+    if video_clip:
+        vid = video_clip["id"]
+        n_fx = len(c.call("clip_effects", {"clip_id": vid})["effects"])
+        video_fx = next((e["id"] for e in c.call("effect_list", {"filter": "bright"}).get("effects", [])), "brightness")
+        expect_error(r, "13. effect_add with an unknown parameter is refused",
+                     lambda: c.call("effect_add", {"clip_id": vid, "effect_id": video_fx, "params": {"no_such_param": 1}}), "no parameter")
+        r.check("13. ... and adds nothing", len(c.call("clip_effects", {"clip_id": vid})["effects"]) == n_fx)
+        partner_fx = {cl["id"]: len(c.call("clip_effects", {"clip_id": cl["id"]})["effects"]) for t in audio_tracks for cl in t["clips"]}
+        expect_error(r, "13. audio_fade on a video-only clip is refused", lambda: c.call("audio_fade", {"clip_id": vid, "in_frames": 10}), "video only")
+        expect_error(r, "13. clip_volume on a video-only clip is refused", lambda: c.call("clip_volume", {"clip_id": vid, "db": -3}), "video only")
+        after_fx = {cid: len(c.call("clip_effects", {"clip_id": cid})["effects"]) for cid in partner_fx}
+        r.check("13. ... and its audio partner is untouched", after_fx == partner_fx, f"{partner_fx} -> {after_fx}")
+    else:
+        r.bad("13. effects", "no video clip on the reopened timeline")
+
+    # #7 batch: a failure is a failed call; keep_going runs the rest.
+    stop = expect_error(r, "13. batch with a failing command is an error",
+                        lambda: c.call("batch", {"commands": [{"action": "status"}, {"action": "clip_move", "clip_id": 999999, "track_id": 0, "position": 0}, {"action": "status"}]}),
+                        "index 1")
+    r.check("13. ... stops at the failure", stop is not None and '"count":2' in stop.replace(" ", ""), (stop or "")[-120:])
+    go = expect_error(r, "13. batch keep_going still reports the failure",
+                      lambda: c.call("batch", {"keep_going": True, "commands": [{"action": "status"}, {"action": "clip_move", "clip_id": 999999, "track_id": 0, "position": 0}, {"action": "status"}]}),
+                      "1 of 3")
+    r.check("13. ... and runs the rest", go is not None and '"count":3' in go.replace(" ", ""), (go or "")[-120:])
+
+    # LOWs: argument checks.
+    expect_error(r, "13. negative position is refused", lambda: c.call("guide_add", {"position": -5}), "non-negative")
+    expect_error(r, "13. huge position is refused", lambda: c.call("guide_add", {"position": 1e12}), "no larger")
+    c.call("guide_add", {"position": 1234, "comment": "first"})
+    expect_error(r, "13. guide_add on an occupied position is refused", lambda: c.call("guide_add", {"position": 1234, "comment": "second"}), "already exists")
+    guide = next((g for g in c.call("timeline_list")["guides"] if g["position"] == 1234), {})
+    r.check("13. ... and the first guide keeps its comment", guide.get("comment") == "first", json.dumps(guide))
+    expect_error(r, "13. unknown render preset is refused", lambda: c.call("render_start", {"output_path": "/tmp/never.mp4", "preset": "No Such Preset"}), "unknown render preset")
+    audio_clip = next((cl for t in audio_tracks for cl in t["clips"]), None)
+    if audio_clip:
+        expect_error(r, "13. clip_volume out of range is refused", lambda: c.call("clip_volume", {"clip_id": audio_clip["id"], "db": 999}), "-100 to 50")
+    else:
+        r.bad("13. clip_volume range", "no audio clip on the reopened timeline")
+    expect_error(r, "13. zero-length color clip is refused", lambda: c.call("bin_add_color", {"color": "#000000", "duration": 0}), "at least one frame")
+
+    # #2/#3 one queue across connections: a second connection hammering
+    # timeline_list while project_open runs must neither crash Kdenlive nor
+    # get an answer meant for someone else.
+    import threading
+    c.call("project_save", {"path": project_path})
+    errors = []
+    answers = []
+    done = threading.Event()
+
+    timings = []  # (sent, answered) per request on the other connection
+    started = threading.Event()
+
+    def hammer():
+        other = Client(args.url)
+        while not done.is_set():
+            sent = time.monotonic()
+            started.set()
+            try:
+                res = other.rpc("tools/call", {"name": "timeline_list", "arguments": {}})
+                answers.append(res)
+                timings.append((sent, time.monotonic()))
+            except Exception as e:  # noqa: BLE001
+                errors.append(str(e))
+            time.sleep(0.02)
+
+    th = threading.Thread(target=hammer)
+    th.start()
+    started.wait(5)
+    time.sleep(0.1)
+    open_start = time.monotonic()
+    try:
+        opened = c.call("project_open", {"path": project_path})
+        r.check("13. project_open while another connection hammers", opened.get("url", "").endswith(".kdenlive"), json.dumps(opened))
+    except Exception as e:  # noqa: BLE001
+        r.bad("13. project_open while another connection hammers", str(e))
+    open_end = time.monotonic()
+    time.sleep(0.3)
+    done.set()
+    th.join(30)
+    # Serialized means: a request sent after project_open started is not
+    # answered until project_open has returned. One answered in between ran
+    # inside project_open's nested event loop — the crash window.
+    inside = [t for t in timings if t[0] > open_start + 0.01 and t[1] < open_end - 0.01]
+    r.check("13. ... no other command ran inside project_open", not inside and timings,
+            f"{len(timings)} answers, {len(inside)} ran inside the open ({open_end - open_start:.2f}s)")
+    wrong = [a for a in answers if "tracks" not in json.dumps(a)]
+    r.check("13. ... the other connection got only its own answers", not errors and not wrong and answers,
+            f"{len(answers)} answers, {len(errors)} errors, {len(wrong)} foreign: {(errors or wrong)[:1]}")
+    try:
+        r.check("13. ... and Kdenlive is still alive", "version" in c.call("status"))
+    except Exception as e:  # noqa: BLE001
+        r.bad("13. Kdenlive still alive", str(e))
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--url", default="http://127.0.0.1:8395/mcp")
@@ -549,6 +711,10 @@ def main():
                 f"before={before_ids} after={after_ids}")
     except Exception as e:  # noqa: BLE001
         r.bad("12. timeline_list after reopen", str(e))
+
+    # ---- 13. regressions from the 2026-10-01 review -------------------------
+    # One check per finding, against the reopened project.
+    review_checks(c, r, args, clip1, clip2, project_path, fps)
 
     # ---- error cases --------------------------------------------------------
     try:

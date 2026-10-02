@@ -52,8 +52,10 @@ kdenlive --mcp-port=8396      # serve on another port
 kdenlive --no-mcp             # do not serve
 ```
 
-If the port cannot be bound (another Kdenlive is already serving it, or
-something else owns the port) the application logs a warning and runs
+`--mcp-port` must be a port number from 1 to 65535; anything else stops
+the launch with an error rather than starting with the channel silently
+off. If the port cannot be bound (another Kdenlive is already serving it,
+or something else owns the port) the application logs a warning and runs
 without the server.
 
 ## Security
@@ -88,20 +90,20 @@ JSON Schema. The set, in workflow order:
 |---|---|
 | `status` | version, whether a project is open, fps/resolution |
 | `capabilities` | this table, as a live schema list |
-| `project_new`, `project_open`, `project_save`, `project_info` | project life cycle. `project_new` takes optional `width`/`height`/`fps` (builds a simplified custom profile — square pixels, progressive, Rec.709 — see Limitations) or an exact profile id; `project_save` without a path uses the project's existing file |
-| `bin_add`, `bin_list`, `bin_add_color`, `bin_add_title` | the project bin. `bin_add` waits for each clip to finish analysis, bounded by `timeout_ms` |
-| `timeline_list` | every track (id, name, audio/video, locked) with its clips (id, bin id, position, in, out, duration, name), plus compositions and guides |
+| `project_new`, `project_open`, `project_save`, `project_info` | project life cycle. `project_new` takes optional `width`/`height`/`fps` (builds a simplified custom profile — square pixels, progressive, Rec.709 — see Limitations; NTSC rates such as 29.97 get their exact N×1000/1001 fraction) or an exact profile id. `project_new` and `project_open` refuse while the open project has unsaved changes — save first, or pass `discard_changes: true` — because Kdenlive would otherwise stop on its modal "Save changes?" box. `project_open` refuses a media file (that is `bin_add`'s job). `project_save` without a path uses the project's existing file |
+| `bin_add`, `bin_list`, `bin_add_color`, `bin_add_title` | the project bin. `bin_add` checks every path before adding any, adds them as one undo step, and waits for each clip to finish analysis, bounded by `timeout_ms`. `bin_list` includes the timeline itself as a `sequence` clip, as Kdenlive's bin does |
+| `timeline_list` | every track (id, name, audio/video, locked) with its clips (id, bin id, position, in, out, duration, name), plus compositions (with the `a_track` each blends against: a track id, `"background"`, or null for automatic) and guides |
 | `track_add` | add an audio or video track |
-| `clip_insert`, `clip_move`, `clip_cut`, `clip_resize`, `clip_delete` | place and edit clips on the timeline. Each fails cleanly (no half-apply) if the edit would overlap another clip |
-| `effect_list`, `effect_add`, `clip_effects`, `effect_remove` | effects on a timeline clip |
-| `audio_fade`, `clip_volume` | the two edits that matter most for narration/music: Kdenlive's own `fadein`/`fadeout` effects, and the built-in `volume` effect in dB |
-| `composition_add`, `composition_list` | transitions/compositions (dissolve, wipe, ...). `b_track` is where it is planted; `a_track` (optional) is the background it composites against — omitted, Kdenlive picks its own automatic choice |
-| `guide_add` | a marker on the timeline |
-| `subtitle_add`, `subtitle_list` | the subtitle track |
+| `clip_insert`, `clip_move`, `clip_cut`, `clip_resize`, `clip_delete` | place and edit clips on the timeline. Each fails cleanly (no half-apply) if the edit would overlap another clip. `clip_delete` is all or nothing, as one undo step |
+| `effect_list`, `effect_add`, `clip_effects`, `effect_remove` | effects on a timeline clip. `effect_add` acts on the one clip named, never on the rest of its group; its `params` land on the row it just added, and an unknown parameter name changes nothing |
+| `audio_fade`, `clip_volume` | the two edits that matter most for narration/music: Kdenlive's own `fadein`/`fadeout` effects, and the built-in `volume` effect in dB (−100 to 50). Both need a clip that carries audio; for the video half of an A/V clip the error names its audio clip |
+| `composition_add`, `composition_list` | transitions/compositions (dissolve, wipe, ...). `b_track` is where it is planted; `a_track` (optional, a track id below `b_track`) is the background it composites against — omitted, Kdenlive picks its own automatic choice |
+| `guide_add` | a marker on the timeline; a position that already has one is an error |
+| `subtitle_add`, `subtitle_list` | the subtitle track. An entry that overlaps another on its layer, or names a layer the project does not have, is an error |
 | `monitor_seek`, `frame_screenshot` | move the project monitor's playhead, and render a frame there through MLT (not a screen grab — works on a hidden display) as a PNG |
 | `render_presets`, `render_start`, `render_status` | render to a file via `kdenlive_render`, the same subprocess `--render` on the command line uses; poll a job by id |
 | `undo`, `redo`, `undo_history` | the project's one undo stack |
-| `batch` | run many commands in one call, in order; stops at the first failure |
+| `batch` | run many commands in one call, in order; stops at the first failure unless `keep_going` |
 
 ### `batch`
 
@@ -109,6 +111,20 @@ Run many commands in one call: `{"commands": [{"action": "clip_insert", ...}, ..
 The reply carries one `{ok, result|error}` per command. A batch cannot
 nest. Use this for anything beyond a couple of edits — a real assembly pass
 is dozens of calls, and batching keeps it one round trip.
+
+A batch with any failing command is a failed call (`isError`): the error
+names the first failure, and the per-command results come back with it.
+It stops there unless `keep_going` is true. A batch is the one tool that
+can leave work half done — the commands before the failure stay applied —
+so read the results and `undo` what should not stay.
+
+### One command at a time
+
+Commands run strictly one after another, across every connection. Several
+of them pump Kdenlive's event loop while they wait (opening a project,
+waiting for clip analysis); a request arriving meanwhile, on any
+connection, waits its turn rather than running inside the one in flight.
+Parallel tool calls are therefore safe, and simply queue.
 
 ### Undoing
 
@@ -126,11 +142,12 @@ is currently undone, so a build pass gone wrong can be walked back precisely.
   today; give `profile` (an exact Kdenlive profile id) instead when one of
   those is needed.
 - **`composition_add`**'s `a_track` goes through
-  `TimelineFunctions::setCompositionATrack()`, which takes a track
-  *position* (row from the bottom), not a track id — converted with
-  `TimelineModel::getTrackPosition()`. Omitting `a_track` leaves Kdenlive's
-  own automatic choice in place (the next video track down), exactly like a
-  freshly-dropped composition in the timeline UI.
+  `TimelineFunctions::setCompositionATrack()`, which takes the track's MLT
+  index — its position + 1, because of the black background track Kdenlive
+  keeps at index 0 — converted with `TimelineModel::getTrackMltIndex()`.
+  It is checked before anything is inserted. Omitting `a_track` leaves
+  Kdenlive's own automatic choice in place (the next video track down),
+  exactly like a freshly-dropped composition in the timeline UI.
 - **`timeline_list`** does not report a track's mute state. `TrackModel`'s
   `isMute()` is only reachable through `TimelineModel`'s own friend list,
   and there is no public `TimelineModel` wrapper for it (there is one for
@@ -158,8 +175,12 @@ is currently undone, so a build pass gone wrong can be walked back precisely.
   pushes nothing. `effect_add`'s `params` and `clip_volume`'s dB are
   wrapped this way (`setParameterUndoable()` in `aicommands.cpp`); adding
   the fadein/fadeout/volume *effect itself* the first time is undoable
-  separately, through `EffectStackModel`'s own
-  `appendEffectWithUndo`/`addClipEffect`.
+  separately, through the clip's own `EffectStackModel::appendEffectWithUndo`
+  (not `TimelineModel::addClipEffect`, which applies to the clip's whole
+  group).
+- **`render_start`** refuses a preset name Kdenlive does not have (its
+  repository would otherwise substitute H.264 without a word), and frees
+  each renderer process once it exits. A crashed renderer reports failure.
 - **`audio_fade` lengths go through `TimelineModel::adjustEffectLength`**,
   the call the timeline's own fade handles make, so a fade lands in the
   clip's own frame range and leaves an "Adjust Fade" undo entry. It reports
@@ -171,9 +192,17 @@ is currently undone, so a build pass gone wrong can be walked back precisely.
 - **`project_open` still blocks on Kdenlive's "missing items" dialog** when
   the project references something that is not there (a moved media file,
   a missing font or image). Nothing can click it, so the call times out and
-  the project does not open. Making the open non-interactive means changing
-  Kdenlive's own loader (`src/doc/kdenlivedoc.cpp` decides between the
-  dialog and a log-only path), which is outside `src/ai/`.
+  the project does not open — and because commands run one at a time,
+  every later command waits behind it until a person answers the dialog.
+  The same holds for Kdenlive's crash-recovery prompt ("Auto-saved file
+  exists"), which appears when a project is opened after a crash left a
+  newer auto-save. A pre-check for that one is deliberately not attempted:
+  `KAutoSaveFile` deletes the auto-save file when the object is destroyed,
+  so probing for it risks destroying the recovery data. Making the open
+  non-interactive means changing Kdenlive's own loader
+  (`src/doc/kdenlivedoc.cpp` decides between the dialog and a log-only
+  path; `ProjectManager::checkForBackupFile` asks about recovery), which is
+  outside `src/ai/`.
 - **No settings-dialog page yet** for `ai/mcp_enabled` / `ai/mcp_port` (see
   Settings and flags above) — change them by editing the config file or
   with the launch flags.

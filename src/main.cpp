@@ -362,7 +362,18 @@ int main(int argc, char *argv[])
     // Recorded now, read by MainWindow::startMcpServer() once the window is
     // built (Core::initGUI() constructs it below); this is the one plain
     // hand-off between the two, no core.* change needed for it.
-    MainWindow::setMcpLaunchOverride(parser.isSet(noMcpOption), parser.isSet(mcpPortOption) ? parser.value(mcpPortOption).toInt() : -1);
+    int mcpPort = -1;
+    if (parser.isSet(mcpPortOption)) {
+        // A bad value is an error, not a quiet "no server": --mcp-port=abc
+        // used to parse as 0 and launch with the channel silently off.
+        bool portOk = false;
+        mcpPort = parser.value(mcpPortOption).toInt(&portOk);
+        if (!portOk || mcpPort < 1 || mcpPort > 65535) {
+            qCritical("--mcp-port must be a port number from 1 to 65535, got \"%s\"", qPrintable(parser.value(mcpPortOption)));
+            return EXIT_FAILURE;
+        }
+    }
+    MainWindow::setMcpLaunchOverride(parser.isSet(noMcpOption), mcpPort);
 
     QUrl renderUrl;
     QString presetName;

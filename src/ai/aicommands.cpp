@@ -55,6 +55,9 @@ SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
 #include <QTemporaryFile>
 #include <QUuid>
 
+#include <cmath>
+#include <limits>
+
 namespace {
 
 // -------------------------------------------------------------------------
@@ -175,6 +178,107 @@ bool setParameterUndoable(const std::shared_ptr<AssetParameterModel> &model, con
     return true;
 }
 
+// project_new / project_open replace the open project. Kdenlive's
+// ProjectManager::closeCurrentDocument asks "Save changes?" in a modal box
+// whenever that project is modified — the normal state after any edit made
+// through this channel — and nothing can click it. So unsaved changes are
+// refused with a reason, or dropped deliberately with discard_changes: true
+// (the project is marked unmodified first, so the box never opens).
+bool mayReplaceProject(const QJsonObject &command, QString &error)
+{
+    KdenliveDoc *doc = pCore->currentDoc();
+    if (!doc || !doc->isModified()) {
+        return true;
+    }
+    if (!command.value(QStringLiteral("discard_changes")).toBool(false)) {
+        error = QStringLiteral("the open project has unsaved changes: project_save first, or pass discard_changes: true to drop them");
+        return false;
+    }
+    doc->setModified(false);
+    return true;
+}
+
+bool hasParameter(const std::shared_ptr<AssetParameterModel> &model, const QString &name)
+{
+    for (int row = 0; row < model->rowCount(); ++row) {
+        if (model->data(model->index(row, 0), AssetParameterModel::NameRole).toString() == name) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Adds effectId to the ONE clip named, and returns that new effect row.
+//
+// TimelineModel::addClipEffect is not used: it applies to every clip in the
+// target's group, so "fade the video half of an A/V clip" quietly added a
+// fade to the audio half and then failed. Here the clip's own stack takes
+// the effect (EffectStackModel::appendEffectWithUndo, the same call
+// addClipEffect makes per clip), a refusal is an error with the reason, and
+// the caller gets the exact row it added, so parameters land on it and not
+// on an older row with the same effect id.
+//
+// params are checked against the new row before anything is pushed; an
+// unknown name takes the effect back out and fails. On success the add is
+// one undo entry; the caller then sets each parameter (one entry each).
+std::shared_ptr<EffectItemModel> appendClipEffect(const std::shared_ptr<TimelineItemModel> &timeline, int clipId, const QString &effectId,
+                                                  const QStringList &paramNames, QString &error)
+{
+    std::shared_ptr<EffectStackModel> stack = timeline->getClipEffectStackModel(clipId);
+    if (!stack) {
+        error = QStringLiteral("clip %1 has no effect stack").arg(clipId);
+        return nullptr;
+    }
+    const auto state = timeline->getClipState(clipId);
+    if (EffectsRepository::get()->isTextEffect(effectId) && state.second != ClipType::Text) {
+        error = QStringLiteral("%1 only applies to title clips").arg(effectId);
+        return nullptr;
+    }
+    if (EffectsRepository::get()->isAudioEffect(effectId) && state.first == PlaylistState::VideoOnly) {
+        error = QStringLiteral("clip %1 is video only; %2 is an audio effect").arg(clipId).arg(effectId);
+        const int partner = timeline->getClipSplitPartner(clipId);
+        if (partner > -1) {
+            error += QStringLiteral(" — its audio is clip %1").arg(partner);
+        }
+        return nullptr;
+    }
+    QSet<int> before;
+    for (int row = 0; row < stack->rowCount(); ++row) {
+        if (auto item = stack->getEffectStackRow(row)) {
+            before.insert(item->getId());
+        }
+    }
+    Fun undo = []() { return true; };
+    Fun redo = []() { return true; };
+    if (!stack->appendEffectWithUndo(effectId, undo, redo).first) {
+        error = QStringLiteral("clip %1 refused %2 (a unique effect already on it, a master-only effect, or the wrong kind of clip)")
+                    .arg(clipId)
+                    .arg(effectId);
+        return nullptr;
+    }
+    std::shared_ptr<EffectItemModel> added;
+    for (int row = 0; row < stack->rowCount() && !added; ++row) {
+        auto item = stack->getEffectStackRow(row);
+        if (item && !before.contains(item->getId())) {
+            added = std::dynamic_pointer_cast<EffectItemModel>(item);
+        }
+    }
+    if (!added) {
+        undo();
+        error = QStringLiteral("added %1 but could not find its row").arg(effectId);
+        return nullptr;
+    }
+    for (const QString &name : paramNames) {
+        if (!hasParameter(added, name)) {
+            undo();
+            error = QStringLiteral("%1 has no parameter \"%2\"").arg(effectId, name);
+            return nullptr;
+        }
+    }
+    pCore->pushUndo(undo, redo, QStringLiteral("Add effect ") + EffectsRepository::get()->getName(effectId));
+    return added;
+}
+
 } // namespace
 
 // ===========================================================================
@@ -219,14 +323,27 @@ std::shared_ptr<ProjectItemModel> AiCommands::currentBin(QString &error)
 
 bool AiCommands::resolveFrames(const QJsonObject &command, const QString &frameField, const QString &secondsField, int &value, QString &error)
 {
-    if (command.contains(frameField) && command.value(frameField).isDouble()) {
-        value = int(std::lround(command.value(frameField).toDouble()));
+    // Every frame-valued field (positions, lengths, subtitle times) is a
+    // non-negative frame count. Checked as a double BEFORE the int
+    // conversion, which overflows into garbage for a large value.
+    const double maxFrames = double(std::numeric_limits<int>::max() / 2);
+    auto take = [&](const QString &field, double frames) {
+        if (!std::isfinite(frames) || frames < 0 || frames > maxFrames) {
+            error = QStringLiteral("\"%1\" must be a non-negative frame value no larger than %2 frames").arg(field).arg(qint64(maxFrames));
+            return false;
+        }
+        value = int(std::lround(frames));
         return true;
+    };
+    if (command.contains(frameField) && command.contains(secondsField)) {
+        error = QStringLiteral("give \"%1\" or \"%2\", not both").arg(frameField, secondsField);
+        return false;
+    }
+    if (command.contains(frameField) && command.value(frameField).isDouble()) {
+        return take(frameField, command.value(frameField).toDouble());
     }
     if (command.contains(secondsField) && command.value(secondsField).isDouble()) {
-        const double fps = pCore->getCurrentFps();
-        value = int(std::lround(command.value(secondsField).toDouble() * fps));
-        return true;
+        return take(secondsField, command.value(secondsField).toDouble() * pCore->getCurrentFps());
     }
     error = QStringLiteral("missing required field \"%1\" (or \"%2\" in seconds)").arg(frameField, secondsField);
     return false;
@@ -258,8 +375,13 @@ bool AiCommands::execute(const QJsonObject &command, QJsonObject &result, QStrin
             error = QStringLiteral("batch needs a non-empty commands array");
             return false;
         }
+        // keep_going: run the rest after a failure instead of stopping.
+        // Either way a batch with any failure is a failed call (isError),
+        // and its per-command results still come back with it.
+        const bool keepGoing = command.value(QStringLiteral("keep_going")).toBool(false);
         QJsonArray results;
         int failures = 0;
+        int firstFailure = -1;
         for (const QJsonValue &value : commands) {
             const QJsonObject sub = value.toObject();
             QJsonObject subResult;
@@ -277,16 +399,28 @@ bool AiCommands::execute(const QJsonObject &command, QJsonObject &result, QStrin
                 entry[QStringLiteral("error")] = subError;
             }
             if (!entry.value(QStringLiteral("ok")).toBool()) {
+                if (firstFailure < 0) {
+                    firstFailure = results.size();
+                }
                 ++failures;
             }
             results << entry;
-            if (failures) {
-                break; // stop at the first failure, as documented
+            if (failures && !keepGoing) {
+                break; // stop at the first failure unless told to keep going
             }
         }
         result[QStringLiteral("results")] = results;
         result[QStringLiteral("count")] = results.size();
         result[QStringLiteral("failures")] = failures;
+        if (failures) {
+            const QJsonObject failed = results.at(firstFailure).toObject();
+            error = QStringLiteral("batch: %1 of %2 command(s) failed; first at index %3 (%4): %5")
+                        .arg(failures)
+                        .arg(results.size())
+                        .arg(firstFailure)
+                        .arg(failed.value(QStringLiteral("action")).toString(), failed.value(QStringLiteral("error")).toString());
+            return false;
+        }
         return true;
     }
 
@@ -362,6 +496,13 @@ bool AiCommands::cmdProjectNew(const QJsonObject &command, QJsonObject &result, 
         return false;
     }
     QString profile = command.value(QStringLiteral("profile")).toString();
+    if (!profile.isEmpty() && !ProfileRepository::get()->profileExists(profile)) {
+        error = QStringLiteral("unknown profile: ") + profile;
+        return false;
+    }
+    if (!mayReplaceProject(command, error)) {
+        return false;
+    }
     if (profile.isEmpty() && command.contains(QStringLiteral("width")) && command.contains(QStringLiteral("height")) &&
         command.contains(QStringLiteral("fps"))) {
         const int width = command.value(QStringLiteral("width")).toInt();
@@ -375,8 +516,22 @@ bool AiCommands::cmdProjectNew(const QJsonObject &command, QJsonObject &result, 
         // 1:1), display aspect = width:height, progressive, Rec.709. Good
         // enough for an AI-authored project; interlaced or non-square-pixel
         // profiles still go through Project Settings by hand, same as today.
-        const int fpsNum = qRound(fps * 1000.0);
-        ProfileParam param(width, height, fpsNum, 1000, width, height, 1, 1, 709, false);
+        //
+        // The NTSC rates (23.976, 29.97, 59.94, ...) are N*1000/1001 exactly;
+        // writing 29.97 as 29970/1000 would be a slightly different rate from
+        // every NTSC source, so they get their real fraction. A whole rate is
+        // N/1; anything else keeps three decimals.
+        int fpsNum = qRound(fps * 1000.0);
+        int fpsDen = 1000;
+        const int ntscBase = qRound(fps * 1001.0 / 1000.0);
+        if (std::abs(fps - qRound(fps)) < 0.001) {
+            fpsNum = qRound(fps);
+            fpsDen = 1;
+        } else if (std::abs(fps - ntscBase * 1000.0 / 1001.0) < 0.001) {
+            fpsNum = ntscBase * 1000;
+            fpsDen = 1001;
+        }
+        ProfileParam param(width, height, fpsNum, fpsDen, width, height, 1, 1, 709, false);
         profile = ProfileRepository::get()->saveProfile(&param, QString());
     }
     // ProjectManager::newFile() is void and silently does NOTHING if
@@ -479,6 +634,17 @@ bool AiCommands::cmdProjectOpen(const QJsonObject &command, QJsonObject &result,
         error = QStringLiteral("no such file: ") + path;
         return false;
     }
+    // openFile() on a media file closes the open project and starts a new
+    // one holding that file as a clip, then this tool would report an error
+    // on top of the damage. A media file belongs in bin_add.
+    const QUrl url = QUrl::fromLocalFile(QFileInfo(path).absoluteFilePath());
+    if (!path.endsWith(QLatin1String(".kdenlive")) && !ProjectManager::isKdenliveProjectFile(url)) {
+        error = QStringLiteral("not a Kdenlive project: %1 (to use a media file, bin_add it)").arg(path);
+        return false;
+    }
+    if (!mayReplaceProject(command, error)) {
+        return false;
+    }
     // Same settle as cmdProjectNew's, cheap insurance here too: whatever
     // timeline-mutating call preceded this one may have armed
     // Monitor::refreshMonitorTimer (see the long comment in cmdProjectNew),
@@ -561,27 +727,48 @@ bool AiCommands::cmdBinAdd(const QJsonObject &command, QJsonObject &result, QStr
         return false;
     }
     const QString parentFolder = pCore->projectItemModel()->getRootFolder()->clipId();
-    const int timeoutMs = command.contains(QStringLiteral("timeout_ms")) ? command.value(QStringLiteral("timeout_ms")).toInt() : 15000;
+    const int timeoutMs = qMax(0, command.contains(QStringLiteral("timeout_ms")) ? command.value(QStringLiteral("timeout_ms")).toInt() : 15000);
 
-    Fun undo = []() { return true; };
-    Fun redo = []() { return true; };
-    QJsonArray ids;
-    QSet<QString> pending;
-    QSet<QString> ready;
-
+    // Every path is checked before anything is added, so a bad path late in
+    // the list cannot leave the earlier ones in the bin.
+    QStringList absolutePaths;
     for (const QJsonValue &value : paths) {
         const QString path = value.toString();
         if (path.isEmpty() || !QFileInfo::exists(path)) {
             error = QStringLiteral("no such file: ") + path;
             return false;
         }
-        const QString absolute = QFileInfo(path).absoluteFilePath();
-        const QString id = ClipCreator::createClipFromFile(absolute, parentFolder, model, undo, redo,
-                                                            [&ready](const QString &readyId) { ready.insert(readyId); });
+        absolutePaths << QFileInfo(path).absoluteFilePath();
+    }
+
+    Fun undo = []() { return true; };
+    Fun redo = []() { return true; };
+    QJsonArray ids;
+    QSet<QString> pending;
+    // The ready callbacks are stored by Kdenlive's clip loader and fire from
+    // the event loop when analysis finishes, which can be long after this
+    // function has returned (timeout, or an early error return). So the set
+    // they write to lives on the heap and each callback holds its own share
+    // of it; a stack set captured by reference was written after it died.
+    auto ready = std::make_shared<QSet<QString>>();
+
+    for (const QString &absolute : std::as_const(absolutePaths)) {
+        // A local pair per clip, merged in only on success, so the rollback
+        // below covers exactly the clips that were added and never replays
+        // anything a failing call already took back itself.
+        Fun localUndo = []() { return true; };
+        Fun localRedo = []() { return true; };
+        const QString id = ClipCreator::createClipFromFile(absolute, parentFolder, model, localUndo, localRedo,
+                                                            [ready](const QString &readyId) { ready->insert(readyId); });
         if (id == QLatin1String("-1")) {
-            error = QStringLiteral("failed to add clip: ") + path;
+            // Take back the clips this call already added; none of it was
+            // pushed to the undo stack yet.
+            undo();
+            error = QStringLiteral("failed to add clip: ") + absolute + QStringLiteral("; nothing was added");
             return false;
         }
+        PUSH_LAMBDA(localRedo, redo);
+        PUSH_FRONT_LAMBDA(localUndo, undo);
         pending.insert(id);
         ids << id;
     }
@@ -590,9 +777,9 @@ bool AiCommands::cmdBinAdd(const QJsonObject &command, QJsonObject &result, QStr
     // pending never changes; ready fills in from the readyCallBacks above as
     // the event loop runs. "still waiting" is always pending - ready,
     // recomputed fresh so nothing here mutates either set.
-    auto stillWaiting = [&pending, &ready]() {
+    auto stillWaiting = [&pending, ready]() {
         QSet<QString> remaining = pending;
-        remaining.subtract(ready);
+        remaining.subtract(*ready);
         return remaining;
     };
     QElapsedTimer timer;
@@ -642,10 +829,16 @@ bool AiCommands::cmdBinAddColor(const QJsonObject &command, QJsonObject &result,
     }
     const QString color = normalizeColor(command.value(QStringLiteral("color")).toString());
     const QString name = command.value(QStringLiteral("name")).toString(QStringLiteral("Color clip"));
+    if (duration <= 0) {
+        error = QStringLiteral("duration must be at least one frame");
+        return false;
+    }
     const QString parentFolder = model->getRootFolder()->clipId();
 
-    QSet<QString> ready;
-    const QString id = ClipCreator::createColorClip(color, duration, name, parentFolder, model, [&ready](const QString &readyId) { ready.insert(readyId); });
+    // No-op ready callback, as bin_add_title has: Kdenlive's clip loader
+    // stores it and calls it from the event loop after this function has
+    // returned, so it must not touch anything on this stack frame.
+    const QString id = ClipCreator::createColorClip(color, duration, name, parentFolder, model, [](const QString &) {});
     if (id == QLatin1String("-1")) {
         error = QStringLiteral("failed to create color clip");
         return false;
@@ -662,6 +855,10 @@ bool AiCommands::cmdBinAddTitle(const QJsonObject &command, QJsonObject &result,
     }
     int duration = 0;
     if (!resolveFrames(command, QStringLiteral("duration"), QStringLiteral("duration_seconds"), duration, error)) {
+        return false;
+    }
+    if (duration <= 0) {
+        error = QStringLiteral("duration must be at least one frame");
         return false;
     }
     const QString text = command.value(QStringLiteral("text")).toString();
@@ -781,6 +978,18 @@ bool AiCommands::cmdTimelineList(const QJsonObject &, QJsonObject &result, QStri
                 compEntry[QStringLiteral("track_id")] = trackId;
                 compEntry[QStringLiteral("position")] = timeline->getCompositionPosition(itemId);
                 compEntry[QStringLiteral("duration")] = timeline->getCompositionPlaytime(itemId);
+                // The background it blends against, as composition_add takes
+                // it: a track id, "background" (Kdenlive's black track) or
+                // null for automatic. ItemATrack is the forced MLT index (the
+                // timeline QML's own "a_track" role), -1 when automatic.
+                const int forced = timeline->data(timeline->makeCompositionIndexFromID(itemId), TimelineModel::ItemATrack).toInt();
+                if (forced < 0) {
+                    compEntry[QStringLiteral("a_track")] = QJsonValue::Null;
+                } else if (forced == 0) {
+                    compEntry[QStringLiteral("a_track")] = QStringLiteral("background");
+                } else {
+                    compEntry[QStringLiteral("a_track")] = timeline->getTrackIndexFromPosition(forced - 1);
+                }
                 compositions << compEntry;
             }
         }
@@ -961,18 +1170,32 @@ bool AiCommands::cmdClipDelete(const QJsonObject &command, QJsonObject &result, 
             return false;
         }
     }
+    // All or nothing: a refusal part-way (a clip on a locked track, say)
+    // rolls back the deletions already done, and success is one undo entry.
+    // Each deletion gets its own local undo/redo because Kdenlive's failing
+    // request* calls roll back everything in the undo they were handed
+    // ("Undo is processed in requestClipDeletion"); with a shared pair, our
+    // own rollback would then replay it a second time.
+    Fun undo = []() { return true; };
+    Fun redo = []() { return true; };
     int deleted = 0;
     for (const QJsonValue &value : clipIds) {
         const int id = value.toInt(-1);
         if (!timeline->isItem(id)) {
             continue; // already gone, e.g. the right half of a just-deleted group
         }
-        if (!timeline->requestItemDeletion(id)) {
-            error = QStringLiteral("failed to delete clip %1").arg(id);
+        Fun localUndo = []() { return true; };
+        Fun localRedo = []() { return true; };
+        if (!timeline->requestItemDeletion(id, localUndo, localRedo, false)) {
+            undo(); // the earlier, successful deletions
+            error = QStringLiteral("failed to delete clip %1 (is its track locked?); nothing was deleted").arg(id);
             return false;
         }
+        PUSH_LAMBDA(localRedo, redo);
+        PUSH_FRONT_LAMBDA(localUndo, undo);
         ++deleted;
     }
+    pCore->pushUndo(undo, redo, deleted == 1 ? QStringLiteral("Delete clip") : QStringLiteral("Delete clips"));
     result[QStringLiteral("deleted")] = deleted;
     return true;
 }
@@ -1015,17 +1238,13 @@ bool AiCommands::cmdEffectAdd(const QJsonObject &command, QJsonObject &result, Q
         error = QStringLiteral("unknown effect_id: ") + effectId;
         return false;
     }
-    timeline->addClipEffect(clipId, effectId);
-
-    std::shared_ptr<EffectStackModel> stack = timeline->getClipEffectStackModel(clipId);
     const QJsonObject params = command.value(QStringLiteral("params")).toObject();
-    if (!params.isEmpty() && stack) {
-        std::shared_ptr<AssetParameterModel> asset = stack->getAssetModelById(effectId);
-        if (asset) {
-            for (auto it = params.constBegin(); it != params.constEnd(); ++it) {
-                setParameterUndoable(asset, it.key(), it.value().toVariant().toString());
-            }
-        }
+    std::shared_ptr<EffectItemModel> effect = appendClipEffect(timeline, clipId, effectId, params.keys(), error);
+    if (!effect) {
+        return false;
+    }
+    for (auto it = params.constBegin(); it != params.constEnd(); ++it) {
+        setParameterUndoable(effect, it.key(), it.value().toVariant().toString());
     }
     result[QStringLiteral("clip_id")] = clipId;
     result[QStringLiteral("effect_id")] = effectId;
@@ -1118,21 +1337,31 @@ bool AiCommands::cmdAudioFade(const QJsonObject &command, QJsonObject &result, Q
         }
     }
 
+    if (fadeIn <= 0 && fadeOut <= 0) {
+        error = QStringLiteral("give in_frames and/or out_frames (or the _seconds forms), greater than zero");
+        return false;
+    }
     std::shared_ptr<EffectStackModel> stack = timeline->getClipEffectStackModel(clipId);
     if (!stack) {
-        error = QStringLiteral("clip has no effect stack (is it an audio clip?)");
+        error = QStringLiteral("clip has no effect stack");
+        return false;
+    }
+    // Checked before either fade is touched, so a refusal never leaves one
+    // fade applied and the other not. The video half of an A/V clip carries
+    // no audio; its audio is the linked clip on an audio track.
+    if (timeline->getClipState(clipId).first == PlaylistState::VideoOnly) {
+        error = QStringLiteral("clip %1 is video only, it has no audio to fade").arg(clipId);
+        const int partner = timeline->getClipSplitPartner(clipId);
+        if (partner > -1) {
+            error += QStringLiteral(" — its audio is clip %1").arg(partner);
+        }
         return false;
     }
 
-    // "fadein"/"fadeout" are real, working effect ids — EffectStackModel
-    // itself appends them by this exact name for the timeline's drag-a-fade-
-    // handle feature (src/effects/effectstack/model/effectstackmodel.cpp:1017,
-    // 1079) — but EffectsRepository::exists() returns false for both
-    // (confirmed live): they are not in its general asset list, the same way
-    // composition_add's "dissolve" is not in TransitionsRepository's. So
-    // their availability is judged the only way that is actually true here:
-    // by whether the stack has one afterwards, not by a repository lookup
-    // first.
+    // "fadein"/"fadeout" are the effects EffectStackModel itself appends for
+    // the timeline's drag-a-fade handles (data/effects/fadein.xml,
+    // fadeout.xml; they only exist once Kdenlive is installed). An existing
+    // row is reused; otherwise one is added to THIS clip only.
     //
     // The length is then set through TimelineModel::adjustEffectLength —
     // the call the timeline's own fade handles make (TimelineController::
@@ -1144,11 +1373,7 @@ bool AiCommands::cmdAudioFade(const QJsonObject &command, QJsonObject &result, Q
     // ran over the whole clip (seen 2026-10-01 as narration fading from the
     // first second).
     auto applyFade = [&](const QString &effectId, bool fromStart, int length) {
-        if (!stack->hasBuiltInEffect(effectId)) {
-            timeline->addClipEffect(clipId, effectId);
-        }
-        if (!stack->getAssetModelById(effectId)) {
-            error = effectId + QStringLiteral(" effect is not available");
+        if (!stack->getAssetModelById(effectId) && !appendClipEffect(timeline, clipId, effectId, {}, error)) {
             return false;
         }
         // A fresh fade starts at its default length, which is > 0, so the
@@ -1187,21 +1412,21 @@ bool AiCommands::cmdClipVolume(const QJsonObject &command, QJsonObject &result, 
         return false;
     }
     const double db = command.value(QStringLiteral("db")).toDouble();
+    if (!command.value(QStringLiteral("db")).isDouble() || !std::isfinite(db) || db < -100 || db > 50) {
+        error = QStringLiteral("db must be a number from -100 to 50");
+        return false;
+    }
 
     std::shared_ptr<EffectStackModel> stack = timeline->getClipEffectStackModel(clipId);
     if (!stack) {
         error = QStringLiteral("clip has no effect stack (is it an audio clip?)");
         return false;
     }
-    // getBuiltInEffect() only finds the specific instance an audio clip may
-    // get auto-added (disabled) at creation time (see
-    // EffectStackModel::hasBuiltInEffect/getBuiltInEffect); it returns
-    // nullptr for a "volume" row added the normal way, by id, through
-    // addClipEffect — confirmed live: addClipEffect happily adds a "volume"
-    // row (clip_effects then lists it, enabled), but getBuiltInEffect still
-    // came back null for it. So the row is found the same way
-    // clip_effects/effect_remove find any row: scan the stack for its asset
-    // id, whichever of the two paths put it there.
+    // One volume row per clip: an existing one (the built-in, possibly
+    // disabled, row an audio clip can carry, or one added earlier) is
+    // reused and enabled, so repeated calls set the level rather than
+    // stacking gains. getBuiltInEffect() only finds the built-in instance,
+    // so the row is found by scanning the stack for its asset id.
     auto findVolumeRow = [&stack]() -> std::shared_ptr<EffectItemModel> {
         for (int row = 0; row < stack->rowCount(); ++row) {
             if (auto effect = std::dynamic_pointer_cast<EffectItemModel>(stack->getEffectStackRow(row))) {
@@ -1212,18 +1437,20 @@ bool AiCommands::cmdClipVolume(const QJsonObject &command, QJsonObject &result, 
         }
         return nullptr;
     };
+    if (timeline->getClipState(clipId).first == PlaylistState::VideoOnly) {
+        error = QStringLiteral("clip %1 is video only, it has no audio").arg(clipId);
+        const int partner = timeline->getClipSplitPartner(clipId);
+        if (partner > -1) {
+            error += QStringLiteral(" — its audio is clip %1").arg(partner);
+        }
+        return false;
+    }
     std::shared_ptr<EffectItemModel> volume = findVolumeRow();
     if (!volume) {
-        if (!EffectsRepository::get()->exists(QStringLiteral("volume"))) {
-            error = QStringLiteral("volume effect is not available");
+        volume = appendClipEffect(timeline, clipId, QStringLiteral("volume"), {QStringLiteral("level")}, error);
+        if (!volume) {
             return false;
         }
-        timeline->addClipEffect(clipId, QStringLiteral("volume"));
-        volume = findVolumeRow();
-    }
-    if (!volume) {
-        error = QStringLiteral("failed to reach the volume effect");
-        return false;
     }
     if (!volume->isAssetEnabled()) {
         Fun undo = []() { return true; };
@@ -1302,23 +1529,39 @@ bool AiCommands::cmdCompositionAdd(const QJsonObject &command, QJsonObject &resu
     if (!resolveFrames(command, QStringLiteral("duration"), QStringLiteral("duration_seconds"), duration, error)) {
         return false;
     }
-
-    int id = -1;
-    if (!timeline->requestCompositionInsertion(type, bTrack, position, duration, std::move(transProps), id)) {
-        error = QStringLiteral("composition insertion failed");
+    if (duration <= 0) {
+        error = QStringLiteral("duration must be at least one frame");
         return false;
     }
+    // a_track is validated BEFORE the insertion, so a bad one changes
+    // nothing. It must be a track below b_track: a composition blends its
+    // own track over something underneath it.
+    int aTrackMlt = -1;
     if (command.contains(QStringLiteral("a_track"))) {
         const int aTrackId = command.value(QStringLiteral("a_track")).toInt(-1);
         if (aTrackId < 0 || !timeline->isTrack(aTrackId)) {
             error = QStringLiteral("unknown a_track");
             return false;
         }
-        // setCompositionATrack takes a track POSITION (row from the
-        // bottom), not a track id — TimelineFunctions::setCompositionATrack
-        // (timelinefunctions.cpp) converts it back via
-        // getTrackIndexFromPosition(aTrack - 1) internally.
-        TimelineFunctions::setCompositionATrack(timeline, id, timeline->getTrackPosition(aTrackId));
+        if (timeline->getTrackPosition(aTrackId) >= timeline->getTrackPosition(bTrack)) {
+            error = QStringLiteral("a_track must be below b_track");
+            return false;
+        }
+        // setCompositionATrack takes the track's MLT index, which is its
+        // position + 1 because of the black background track Kdenlive keeps
+        // at index 0 (TimelineModel::getTrackMltIndex; setCompositionATrack
+        // maps it back with getTrackIndexFromPosition(aTrack - 1)). Passing
+        // the bare position blended against the track one below.
+        aTrackMlt = timeline->getTrackMltIndex(aTrackId);
+    }
+
+    int id = -1;
+    if (!timeline->requestCompositionInsertion(type, bTrack, position, duration, std::move(transProps), id)) {
+        error = QStringLiteral("composition insertion failed (does it overlap another composition on that track?)");
+        return false;
+    }
+    if (aTrackMlt > 0) {
+        TimelineFunctions::setCompositionATrack(timeline, id, aTrackMlt);
     }
     result[QStringLiteral("composition_id")] = id;
     return true;
@@ -1357,8 +1600,15 @@ bool AiCommands::cmdGuideAdd(const QJsonObject &command, QJsonObject &result, QS
     }
     const QString comment = command.value(QStringLiteral("comment")).toString();
     const double fps = pCore->getCurrentFps();
+    // MarkerListModel::addMarker on an occupied position edits that guide
+    // (new comment) rather than failing, so the tool checks first: adding a
+    // guide must not silently rename one that is already there.
+    if (guideModel->hasMarker(GenTime(position, fps))) {
+        error = QStringLiteral("a guide already exists at frame %1").arg(position);
+        return false;
+    }
     if (!guideModel->addMarker(GenTime(position, fps), comment)) {
-        error = QStringLiteral("failed to add guide (one may already exist at that position)");
+        error = QStringLiteral("failed to add guide");
         return false;
     }
     result[QStringLiteral("position")] = position;
@@ -1403,11 +1653,37 @@ bool AiCommands::cmdSubtitleAdd(const QJsonObject &command, QJsonObject &result,
     const int layer = command.value(QStringLiteral("layer")).toInt(0);
     const double fps = pCore->getCurrentFps();
 
+    // SubtitleModel::addSubtitle(start, event, undo, redo) returns true
+    // whenever the subtitle track is not locked; it ignores whether the
+    // inner add happened. So what it would silently drop is refused here
+    // first, and the add is confirmed by the count afterwards.
+    if (subtitles->isLocked()) {
+        error = QStringLiteral("the subtitle track is locked");
+        return false;
+    }
+    if (layer < 0 || layer > subtitles->getMaxLayer()) {
+        error = QStringLiteral("layer must be from 0 to %1 (the subtitle layers this project has)").arg(subtitles->getMaxLayer());
+        return false;
+    }
+    for (const auto &existing : subtitles->getAllSubtitles()) {
+        if (existing.first.first != layer) {
+            continue;
+        }
+        const int otherStart = existing.first.second.frames(fps);
+        const int otherEnd = existing.second.endTime().frames(fps);
+        if (start < otherEnd && otherStart < end) {
+            error = QStringLiteral("a subtitle on layer %1 already covers frames %2-%3").arg(layer).arg(otherStart).arg(otherEnd);
+            return false;
+        }
+    }
+    const int countBefore = subtitles->count();
+
     SubtitleEvent event(true, GenTime(end, fps), QString(), QString(), 0, 0, 0, QString(), text);
     Fun undo = []() { return true; };
     Fun redo = []() { return true; };
-    if (!subtitles->addSubtitle({layer, GenTime(start, fps)}, event, undo, redo)) {
-        error = QStringLiteral("failed to add subtitle (does one already occupy that range?)");
+    if (!subtitles->addSubtitle({layer, GenTime(start, fps)}, event, undo, redo) || subtitles->count() != countBefore + 1) {
+        undo();
+        error = QStringLiteral("failed to add subtitle");
         return false;
     }
     pCore->pushUndo(undo, redo, QStringLiteral("Add subtitle"));
@@ -1544,6 +1820,13 @@ bool AiCommands::cmdRenderStart(const QJsonObject &command, QJsonObject &result,
         return false;
     }
     const QString preset = command.value(QStringLiteral("preset")).toString(QStringLiteral("MP4-H264/AAC"));
+    // RenderPresetRepository::getPreset quietly substitutes H.264 for a
+    // name it does not know (and dereferences begin() of an empty map), so
+    // the name is checked here: a typo must not render the wrong format.
+    if (!RenderPresetRepository::get()->presetExists(preset)) {
+        error = QStringLiteral("unknown render preset: %1 (render_presets lists them)").arg(preset);
+        return false;
+    }
 
     RenderRequest request;
     request.setOutputFile(outputPath);
@@ -1567,6 +1850,10 @@ bool AiCommands::cmdRenderStart(const QJsonObject &command, QJsonObject &result,
             return false;
         }
     }
+    if (in >= 0 && out >= 0 && out <= in) {
+        error = QStringLiteral("out must be after in");
+        return false;
+    }
     if (in >= 0 || out >= 0) {
         request.setBounds(in, out);
     }
@@ -1582,6 +1869,7 @@ bool AiCommands::cmdRenderStart(const QJsonObject &command, QJsonObject &result,
     }
 
     QJsonArray jobIds;
+    QStringList started;
     for (const RenderRequest::RenderJob &job : jobs) {
         const QStringList args = RenderRequest::argsByJob(job, false);
         auto *process = new QProcess();
@@ -1590,6 +1878,8 @@ bool AiCommands::cmdRenderStart(const QJsonObject &command, QJsonObject &result,
         entry.process = process;
         entry.outputPath = job.outputFile;
 
+        // The output is copied into the registry as it arrives, so the
+        // process can be freed once it has finished.
         QObject::connect(process, &QProcess::readyReadStandardOutput, process, [process, jobId]() {
             renderJobRegistry()[jobId].stdoutBuf += process->readAllStandardOutput();
         });
@@ -1597,10 +1887,20 @@ bool AiCommands::cmdRenderStart(const QJsonObject &command, QJsonObject &result,
             renderJobRegistry()[jobId].stderrBuf += process->readAllStandardError();
         });
         QObject::connect(process, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), process,
-                          [jobId](int exitCode, QProcess::ExitStatus) {
+                          [process, jobId](int exitCode, QProcess::ExitStatus status) {
+                              if (!renderJobRegistry().contains(jobId)) {
+                                  process->deleteLater();
+                                  return;
+                              }
                               RenderJobEntry &entry = renderJobRegistry()[jobId];
+                              entry.stdoutBuf += process->readAllStandardOutput();
+                              entry.stderrBuf += process->readAllStandardError();
                               entry.finished = true;
-                              entry.exitCode = exitCode;
+                              // A crashed renderer is a failure even if its
+                              // exit code happens to read 0.
+                              entry.exitCode = status == QProcess::CrashExit ? -1 : exitCode;
+                              entry.process = nullptr;
+                              process->deleteLater();
                           });
 
         process->start(KdenliveSettings::kdenliverendererpath(), args);
@@ -1608,8 +1908,19 @@ bool AiCommands::cmdRenderStart(const QJsonObject &command, QJsonObject &result,
             error = QStringLiteral("failed to start the renderer process");
             renderJobRegistry().remove(jobId);
             delete process;
+            // Stop the jobs of this same render that did start: a partial
+            // render the caller was told failed must not keep running.
+            for (const QString &startedId : std::as_const(started)) {
+                RenderJobEntry stopped = renderJobRegistry().take(startedId);
+                if (stopped.process) {
+                    stopped.process->kill();
+                    stopped.process->waitForFinished(2000);
+                    stopped.process->deleteLater();
+                }
+            }
             return false;
         }
+        started << jobId;
         jobIds << jobId;
     }
     result[QStringLiteral("job")] = jobIds.first();
@@ -1810,9 +2121,12 @@ QJsonArray AiCommands::toolSpecs()
     tools << toolSpec("batch",
                       "Run many commands in one call, in order. Each entry is a command object "
                       "({\"action\": ..., ...fields}); the reply carries one {ok, result|error} per "
-                      "command. Stops at the first failure. Use this for anything beyond a couple of "
-                      "edits.",
-                      {{"commands", "array", "the commands to run", true, arrayOfObjects()}});
+                      "command. Stops at the first failure unless keep_going is true. Any failure makes the "
+                      "whole call an error (isError), with the per-command results still attached. Commands "
+                      "that ran before a failure stay applied: use undo to take them back. Use this for "
+                      "anything beyond a couple of edits.",
+                      {{"commands", "array", "the commands to run", true, arrayOfObjects()},
+                       {"keep_going", "boolean", "run the remaining commands after a failure (default false)"}});
 
     tools << toolSpec("status", "Version, whether a project is open, and its fps/resolution.", {});
 
@@ -1825,9 +2139,14 @@ QJsonArray AiCommands::toolSpecs()
         {{"width", "integer", "profile width in pixels"},
          {"height", "integer", "profile height in pixels"},
          {"fps", "number", "profile frame rate"},
-         {"profile", "string", "an exact Kdenlive profile id, alternative to width/height/fps"}});
+         {"profile", "string", "an exact Kdenlive profile id, alternative to width/height/fps"},
+         {"discard_changes", "boolean", "drop the open project's unsaved changes; without it, unsaved changes are an error"}});
 
-    tools << toolSpec("project_open", "Open a .kdenlive project file.", {{"path", "string", "path to the .kdenlive file", true}});
+    tools << toolSpec("project_open",
+                      "Open a .kdenlive project file. Refuses a media file (use bin_add) and, unless "
+                      "discard_changes is true, refuses while the open project has unsaved changes.",
+                      {{"path", "string", "path to the .kdenlive file", true},
+                       {"discard_changes", "boolean", "drop the open project's unsaved changes"}});
 
     tools << toolSpec("project_save",
                       "Save the current project. Without a path, saves to the project's existing file "
@@ -1861,7 +2180,7 @@ QJsonArray AiCommands::toolSpecs()
          {"style", "object", "optional {font, font_size, color (\"r,g,b,a\")}", false, objectSchema()}});
 
     tools << toolSpec("timeline_list",
-                      "Every track (id, name, audio/video, locked/muted) with its clips (id, bin id, "
+                      "Every track (id, name, audio/video, locked) with its clips (id, bin id, "
                       "position, in, out, duration, name), plus compositions and guides.",
                       {});
 
@@ -1894,12 +2213,13 @@ QJsonArray AiCommands::toolSpecs()
                        {"size_seconds", "number", "size in seconds, instead of size"},
                        {"from_right", "boolean", "resize the right (out) edge; false resizes the left (in) edge. Default true."}});
 
-    tools << toolSpec("clip_delete", "Delete one or more timeline clips (or compositions).",
+    tools << toolSpec("clip_delete", "Delete one or more timeline clips (or compositions). All or nothing, one undo step.",
                       {{"clip_ids", "array", "ids to delete", true, arrayOf("integer")}});
 
     tools << toolSpec("effect_list", "Available effect ids and names.", {{"filter", "string", "case-insensitive substring filter"}});
 
-    tools << toolSpec("effect_add", "Add an effect to a timeline clip, optionally setting its parameters.",
+    tools << toolSpec("effect_add", "Add an effect to this one timeline clip (not its group), optionally setting its "
+                      "parameters on the new effect. An unknown parameter name changes nothing.",
                       {{"clip_id", "integer", "id of the clip", true},
                        {"effect_id", "string", "an id from effect_list", true},
                        {"params", "object", "parameter name -> value, applied after adding", false, objectSchema()}});
@@ -1912,7 +2232,8 @@ QJsonArray AiCommands::toolSpecs()
 
     tools << toolSpec("audio_fade",
                       "Set an audio clip's fade in and/or fade out length, using Kdenlive's own fadein/"
-                      "fadeout effects. A length of 0 (or omitted) leaves that fade untouched.",
+                      "fadeout effects. A length of 0 (or omitted) leaves that fade untouched. The clip must "
+                      "carry audio: for the video half of an A/V clip, the error names its audio clip.",
                       {{"clip_id", "integer", "id of the clip", true},
                        {"in_frames", "integer", "fade-in length in frames"},
                        {"in_seconds", "number", "fade-in length in seconds, instead of in_frames"},
@@ -1925,7 +2246,8 @@ QJsonArray AiCommands::toolSpecs()
     tools << toolSpec("composition_add",
                       "Add a composition (transition), e.g. a dissolve, at a position on a track. b_track is "
                       "where it is planted (the foreground); a_track is the background it composites against "
-                      "— omit it for Kdenlive's own automatic choice (the next video track down).",
+                      "— omit it for Kdenlive's own automatic choice (the next video track down). a_track must "
+                      "be below b_track.",
                       {{"type", "string", "a composition id from composition_list, e.g. \"dissolve\"; default \"dissolve\""},
                        {"b_track", "integer", "the track the composition is planted on", true},
                        {"a_track", "integer", "the background track id; omit for automatic"},
@@ -1936,18 +2258,18 @@ QJsonArray AiCommands::toolSpecs()
 
     tools << toolSpec("composition_list", "Available composition/transition ids and names.", {});
 
-    tools << toolSpec("guide_add", "Add a guide (marker) on the timeline.",
+    tools << toolSpec("guide_add", "Add a guide (marker) on the timeline. A position that already has one is an error.",
                       {{"position", "integer", "frame position"},
                        {"position_seconds", "number", "position in seconds, instead of position"},
                        {"comment", "string", "guide text"}});
 
-    tools << toolSpec("subtitle_add", "Add a subtitle entry.",
+    tools << toolSpec("subtitle_add", "Add a subtitle entry. Refused if it overlaps another on the same layer.",
                       {{"start", "integer", "start frame"},
                        {"start_seconds", "number", "start in seconds, instead of start"},
                        {"end", "integer", "end frame"},
                        {"end_seconds", "number", "end in seconds, instead of end"},
                        {"text", "string", "subtitle text", true},
-                       {"layer", "integer", "subtitle layer, default 0"}});
+                       {"layer", "integer", "subtitle layer, default 0; must be an existing layer"}});
 
     tools << toolSpec("subtitle_list", "Every subtitle entry: layer, start, end (frames), text.", {});
 

@@ -422,6 +422,11 @@ QJsonObject McpProtocol::callTool(const QString &name, const QJsonObject &argume
 
     if (!m_executor || !m_executor(command, result, command_error)) {
         content << textContent(command_error.isEmpty() ? QStringLiteral("the command failed") : command_error);
+        // A failed command may still say what it got done first (a batch's
+        // per-command results); the client needs that to know what to undo.
+        if (!result.isEmpty()) {
+            content << textContent(QString::fromUtf8(QJsonDocument(result).toJson(QJsonDocument::Compact)));
+        }
         reply[QStringLiteral("content")] = content;
         reply[QStringLiteral("isError")] = true;
         return reply;
