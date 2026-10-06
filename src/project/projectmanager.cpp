@@ -529,7 +529,10 @@ bool ProjectManager::saveFileAs(const QString &outputFileName, bool saveOverExis
     }
     prepareSave();
     QString saveFolder = QFileInfo(outputFileName).absolutePath();
-    m_project->updateWorkFilesBeforeSave(outputFileName);
+    // A caller that saves over the existing project (the MCP project_save)
+    // replaces its subtitle files too, instead of stopping on a modal prompt
+    // for each one.
+    m_project->updateWorkFilesBeforeSave(outputFileName, false, !saveOverExistingFile);
     checkProjectIntegrity();
     QString scene = projectSceneList(saveFolder).first;
     if (!m_replacementPattern.isEmpty()) {

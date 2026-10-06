@@ -128,7 +128,9 @@ public:
     const QString description(const QString suffix = QString()) const;
     void setUrl(const QUrl &url);
     /** @brief Update path of subtitle url and timewarp sequence playlists. */
-    void updateWorkFilesBeforeSave(const QString &newUrl = QString(), bool onRender = false);
+    /** @param confirmOverwrite ask before replacing a subtitle file that already exists at the new path;
+     *  false when the caller has already decided to save over the existing project */
+    void updateWorkFilesBeforeSave(const QString &newUrl = QString(), bool onRender = false, bool confirmOverwrite = true);
     /** @brief Restore tmp work path for subtitle filters after saving. */
     void updateWorkFilesAfterSave();
 

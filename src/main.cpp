@@ -52,6 +52,7 @@ SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
 #include <QDir>
 #include <QIcon>
 #include <QProcess>
+#include <QQmlEngine>
 #include <QQuickStyle>
 #include <QQuickWindow>
 #include <QResource>
@@ -235,9 +236,24 @@ int main(int argc, char *argv[])
 
     Application app(argc, argv);
 
-    // Default to org.kde.desktop style unless the user forces another style
+    // Default to org.kde.desktop style unless the user forces another style.
+    // Without that style installed the splash screen fails to load and the
+    // app crashes, so fall back to Fusion, which ships with Qt.
     if (qEnvironmentVariableIsEmpty("QT_QUICK_CONTROLS_STYLE")) {
-        QQuickStyle::setStyle(QStringLiteral("org.kde.desktop"));
+        bool desktopStyleFound = false;
+        const QStringList importPaths = QQmlEngine().importPathList();
+        for (const QString &path : importPaths) {
+            if (QFile::exists(path + QStringLiteral("/org/kde/desktop/qmldir"))) {
+                desktopStyleFound = true;
+                break;
+            }
+        }
+        if (desktopStyleFound) {
+            QQuickStyle::setStyle(QStringLiteral("org.kde.desktop"));
+        } else {
+            qWarning() << "QML style org.kde.desktop is not installed, using Fusion";
+            QQuickStyle::setStyle(QStringLiteral("Fusion"));
+        }
     }
 
     // trigger initialisation of proper application style

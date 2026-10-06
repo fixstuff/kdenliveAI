@@ -1017,10 +1017,10 @@ void KdenliveDoc::restoreRenderAssets()
     updateWorkFilesAfterSave();
 }
 
-void KdenliveDoc::updateWorkFilesBeforeSave(const QString &newUrl, bool onRender)
+void KdenliveDoc::updateWorkFilesBeforeSave(const QString &newUrl, bool onRender, bool confirmOverwrite)
 {
     QMapIterator<QUuid, std::shared_ptr<TimelineItemModel>> j(m_timelines);
-    bool checkOverwrite = QUrl::fromLocalFile(newUrl) != m_url;
+    bool checkOverwrite = confirmOverwrite && QUrl::fromLocalFile(newUrl) != m_url;
     while (j.hasNext()) {
         j.next();
         if (j.value()->hasSubtitleModel()) {

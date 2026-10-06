@@ -955,6 +955,9 @@ bool AiCommands::cmdTimelineList(const QJsonObject &, QJsonObject &result, QStri
         QJsonObject trackEntry;
         trackEntry[QStringLiteral("id")] = trackId;
         trackEntry[QStringLiteral("name")] = timeline->getTrackTagById(trackId);
+        // "name" is the positional tag (V1, A2, ...); the name given at
+        // track_add or typed in the track header is the label.
+        trackEntry[QStringLiteral("label")] = timeline->getTrackProperty(trackId, QStringLiteral("kdenlive:track_name")).toString();
         const bool isAudio = timeline->isAudioTrack(trackId);
         trackEntry[QStringLiteral("audio")] = isAudio;
         trackEntry[QStringLiteral("locked")] = timeline->trackIsLocked(trackId);
@@ -1063,12 +1066,38 @@ bool AiCommands::cmdClipInsert(const QJsonObject &command, QJsonObject &result, 
         return false;
     }
 
+    // Insert as a drop onto track_id does (useTargets = false), not through the
+    // timeline's target tracks. The audio targets are per bin clip and the UI
+    // only sets them when the clip is opened in the clip monitor, which no MCP
+    // caller does — through the targets, an audio+video clip landed as picture
+    // only and its sound was silently dropped (seen 2026-10-05 with narrated
+    // footage). The drop path puts the sound on the mirror audio track and
+    // groups the two.
     int id = -1;
-    if (!timeline->requestClipInsertion(binId, trackId, position, id)) {
-        error = QStringLiteral("clip insertion failed (does it overlap another clip?)");
-        return false;
+    if (!timeline->requestClipInsertion(binId, trackId, position, id, true, false, false)) {
+        // The drop fails as a whole when the sound has nowhere to go: a video
+        // track added after the project was made has no mirror audio track,
+        // or the mirror is occupied there. Place the picture alone ("V" is
+        // Kdenlive's video-only drop prefix) and say the sound was not placed,
+        // rather than failing a placeable clip or dropping the sound silently.
+        // A picture that itself overlaps still fails here.
+        std::shared_ptr<ProjectItemModel> model = pCore->projectItemModel();
+        std::shared_ptr<ProjectClip> clip = model ? model->getClipByBinID(binId) : nullptr;
+        const bool hasBoth = clip && clip->hasAudioAndVideo() && !timeline->isAudioTrack(trackId);
+        if (!hasBoth || !timeline->requestClipInsertion(QStringLiteral("V") + binId, trackId, position, id, true, false, false)) {
+            error = QStringLiteral("clip insertion failed (does it overlap another clip?)");
+            return false;
+        }
+        result[QStringLiteral("audio_not_placed")] =
+            QStringLiteral("the sound had no free audio track mirroring this video track at this position; "
+                           "add an audio track (track_add kind \"audio\") or free the mirror track");
     }
     result[QStringLiteral("clip_id")] = id;
+    const int partner = timeline->getClipSplitPartner(id);
+    if (partner > -1) {
+        result[QStringLiteral("audio_clip_id")] = partner;
+        result[QStringLiteral("audio_track_id")] = timeline->getClipTrackId(partner);
+    }
     return true;
 }
 
@@ -1555,6 +1584,45 @@ bool AiCommands::cmdCompositionAdd(const QJsonObject &command, QJsonObject &resu
         aTrackMlt = timeline->getTrackMltIndex(aTrackId);
     }
 
+    // Direction, as TimelineController::insertComposition decides it for a
+    // composition dropped in the UI: when the clip on b_track ends before the
+    // clip underneath, the handoff runs top to bottom and the transition must
+    // be reversed. Without this a dissolve from an upper clip into a lower one
+    // plays backwards (seen 2026-10-05: the incoming scene flashed in at the
+    // first frame and the outgoing one faded back). An explicit "reverse"
+    // overrides the automatic choice.
+    bool reverse = false;
+    if (command.contains(QStringLiteral("reverse"))) {
+        reverse = command.value(QStringLiteral("reverse")).toBool();
+    } else {
+        int bottomTid = -1;
+        if (aTrackMlt > 0) {
+            bottomTid = command.value(QStringLiteral("a_track")).toInt(-1);
+        } else {
+            const int belowPos = timeline->getPreviousVideoTrackPos(bTrack);
+            if (belowPos > 0) {
+                bottomTid = timeline->getTrackIndexFromPosition(belowPos - 1);
+            }
+        }
+        const int topClip = timeline->getClipByPosition(bTrack, position);
+        const int bottomClip = bottomTid > -1 ? timeline->getClipByPosition(bottomTid, position) : -1;
+        if (topClip > -1 && bottomClip > -1) {
+            reverse = timeline->getClipPosition(topClip) + timeline->getClipPlaytime(topClip) <
+                      timeline->getClipPosition(bottomClip) + timeline->getClipPlaytime(bottomClip);
+        }
+    }
+    if (reverse) {
+        if (type == QLatin1String("dissolve")) {
+            transProps->set("reverse", 1);
+        } else if (type == QLatin1String("composite")) {
+            transProps->set("invert", 1);
+        } else if (type == QLatin1String("wipe")) {
+            transProps->set("geometry", "0=0% 0% 100% 100% 100%;-1=0% 0% 100% 100% 0%");
+        } else if (type == QLatin1String("slide")) {
+            transProps->set("rect", "0=0% 0% 100% 100% 100%;-1=100% 0% 100% 100% 100%");
+        }
+    }
+
     int id = -1;
     if (!timeline->requestCompositionInsertion(type, bTrack, position, duration, std::move(transProps), id)) {
         error = QStringLiteral("composition insertion failed (does it overlap another composition on that track?)");
@@ -1564,6 +1632,7 @@ bool AiCommands::cmdCompositionAdd(const QJsonObject &command, QJsonObject &resu
         TimelineFunctions::setCompositionATrack(timeline, id, aTrackMlt);
     }
     result[QStringLiteral("composition_id")] = id;
+    result[QStringLiteral("reversed")] = reverse;
     return true;
 }
 
@@ -2180,7 +2249,8 @@ QJsonArray AiCommands::toolSpecs()
          {"style", "object", "optional {font, font_size, color (\"r,g,b,a\")}", false, objectSchema()}});
 
     tools << toolSpec("timeline_list",
-                      "Every track (id, name, audio/video, locked) with its clips (id, bin id, "
+                      "Every track (id, name = positional tag like V1/A2, label = the track's own name, "
+                      "audio/video, locked) with its clips (id, bin id, "
                       "position, in, out, duration, name), plus compositions and guides.",
                       {});
 
@@ -2190,7 +2260,11 @@ QJsonArray AiCommands::toolSpecs()
                        {"position", "integer", "track order position; end of the stack if omitted"}});
 
     tools << toolSpec("clip_insert",
-                      "Insert a bin clip onto a track at a position. Fails if it would overlap another clip.",
+                      "Insert a bin clip onto a track at a position. Fails if it would overlap another clip. "
+                      "A clip with picture and sound placed on a video track brings its sound onto the mirror "
+                      "audio track, grouped, and reports it as audio_clip_id / audio_track_id. When that "
+                      "mirror track is missing or occupied the picture is placed alone and audio_not_placed "
+                      "says why.",
                       {{"bin_id", "string", "id from bin_add / bin_list", true},
                        {"track_id", "integer", "id from timeline_list", true},
                        {"position", "integer", "frame to insert at"},
@@ -2247,8 +2321,10 @@ QJsonArray AiCommands::toolSpecs()
                       "Add a composition (transition), e.g. a dissolve, at a position on a track. b_track is "
                       "where it is planted (the foreground); a_track is the background it composites against "
                       "— omit it for Kdenlive's own automatic choice (the next video track down). a_track must "
-                      "be below b_track.",
+                      "be below b_track. The direction is chosen as the timeline UI chooses it: when the "
+                      "b_track clip ends first the transition runs top to bottom (reported as reversed).",
                       {{"type", "string", "a composition id from composition_list, e.g. \"dissolve\"; default \"dissolve\""},
+                       {"reverse", "boolean", "force the direction instead of the automatic choice"},
                        {"b_track", "integer", "the track the composition is planted on", true},
                        {"a_track", "integer", "the background track id; omit for automatic"},
                        {"position", "integer", "frame to insert at"},

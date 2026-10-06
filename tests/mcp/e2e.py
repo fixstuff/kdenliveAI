@@ -202,6 +202,94 @@ def media_count(c):
     return sum(1 for cl in c.call("bin_list")["clips"] if cl.get("type") != "sequence")
 
 
+def demo_checks(c, r, clip2, project_path):
+    """Regressions found building a demo project (2026-10-05)."""
+    audio = str(Path(clip2).with_name("audio.wav"))
+
+    # clip_insert went through the timeline's audio targets, which only the
+    # clip monitor sets: picture with sound landed as picture only, the
+    # sound silently dropped. The demo added its scenes and an audio-only
+    # bed in one bin_add, so do the same here.
+    try:
+        original_video = [t["id"] for t in c.call("timeline_list")["tracks"] if not t["audio"]]
+        lower = c.call("track_add", {"kind": "video", "name": "DemoLower"})["track_id"]
+        upper = c.call("track_add", {"kind": "video", "name": "DemoUpper"})["track_id"]
+        before = {cl["id"] for cl in c.call("bin_list")["clips"]}
+        c.call("bin_add", {"paths": [clip2, audio], "timeout_ms": 20000})
+        added = [cl for cl in c.call("bin_list")["clips"] if cl["id"] not in before]
+        av = next(cl for cl in added if cl["name"] == "clip2.mp4")
+        ins = c.call("clip_insert", {"bin_id": av["id"], "track_id": original_video[0], "position": 5000})
+        tl = c.call("timeline_list")
+        on_audio = [cl["id"] for t in tl["tracks"] if t["audio"] for cl in t["clips"]]
+        r.check("14. clip_insert of picture+sound reports its audio clip", "audio_clip_id" in ins, json.dumps(ins))
+        r.check("14. ... and the sound is on an audio track", ins.get("audio_clip_id") in on_audio, json.dumps(ins))
+        # A video track added later has no mirror audio track: the picture
+        # still lands, and the result says the sound did not.
+        alone = c.call("clip_insert", {"bin_id": av["id"], "track_id": lower, "position": 5300})
+        r.check("14. on a track with no mirror audio, the picture lands and audio_not_placed says so",
+                "clip_id" in alone and "audio_not_placed" in alone and "audio_clip_id" not in alone, json.dumps(alone))
+        labels = {t["id"]: t.get("label") for t in tl["tracks"]}
+        r.check("14. timeline_list reports the track_add name as label", labels.get(upper) == "DemoUpper", json.dumps(labels))
+
+        # composition_add did not choose a direction the way the timeline UI
+        # does: a dissolve from an upper clip into a lower one ran backwards.
+        # Color clips: picture only, so overlapping them cannot collide on an
+        # audio track. Upper clip ends inside the lower one -> top-to-bottom
+        # -> reversed.
+        dur = 50
+        color = c.call("bin_add_color", {"color": "#884422", "duration": dur})["bin_id"]
+        c.call("clip_insert", {"bin_id": color, "track_id": lower, "position": 8000})
+        c.call("clip_insert", {"bin_id": color, "track_id": upper, "position": 8000 - dur + 10})
+        down = c.call("composition_add", {"type": "dissolve", "b_track": upper, "a_track": lower, "position": 8000, "duration": 10})
+        r.check("14. dissolve from an upper clip into a lower one is reversed", down.get("reversed") is True, json.dumps(down))
+        # Lower clip ends inside a later upper one -> bottom-to-top -> not reversed.
+        c.call("clip_insert", {"bin_id": color, "track_id": upper, "position": 8000 + dur - 10})
+        up = c.call("composition_add", {"type": "dissolve", "b_track": upper, "a_track": lower, "position": 8000 + dur - 10, "duration": 10})
+        r.check("14. dissolve from a lower clip into an upper one is not reversed", up.get("reversed") is False, json.dumps(up))
+        forced = c.call("composition_add", {"type": "dissolve", "b_track": upper, "a_track": lower, "position": 7000, "duration": 10, "reverse": True})
+        r.check("14. reverse forces the direction", forced.get("reversed") is True, json.dumps(forced))
+    except Exception as e:  # noqa: BLE001
+        r.bad("14. clip_insert / composition direction", str(e))
+
+    # project_save over a path whose subtitle file already exists stopped on
+    # a modal "overwrite?" prompt and stalled the channel.
+    try:
+        c.call("subtitle_add", {"start": 6000, "end": 6025, "text": "demo regression"})
+        target = Path(project_path).with_name("e2e_save_over.kdenlive")
+        sidecar = Path(str(target) + ".ass")
+        sidecar.write_text("stale\n")
+        saved = c.call("project_save", {"path": str(target)})
+        r.check("14. project_save over an existing subtitle file does not prompt", saved.get("url") == str(target), json.dumps(saved))
+        r.check("14. ... and replaces it", "demo regression" in sidecar.read_text(errors="replace"), sidecar.read_text(errors="replace")[:120])
+    except Exception as e:  # noqa: BLE001
+        r.bad("14. project_save over an existing subtitle file", str(e))
+        return
+
+    # The direction must be in the project, not only in the reply: read the
+    # dissolves' reverse property back from the file just saved.
+    try:
+        import xml.etree.ElementTree as ET
+        fps = c.call("project_info")["fps"]
+
+        def frames(hms):
+            h, m, s = hms.split(":")
+            return round((int(h) * 3600 + int(m) * 60 + float(s)) * fps)
+
+        reverse_at = {}
+        for t in ET.parse(target).getroot().iter("transition"):
+            props = {p.get("name"): p.text for p in t.findall("property")}
+            if props.get("kdenlive_id") == "dissolve":
+                reverse_at[frames(t.get("in"))] = props.get("reverse")
+        def at(frame):  # the file keeps milliseconds; allow a frame of rounding
+            return next((v for f, v in reverse_at.items() if abs(f - frame) <= 1), "missing")
+
+        r.check("14. saved project: the upper-to-lower dissolve has reverse=1", at(8000) == "1", json.dumps(reverse_at))
+        r.check("14. saved project: the lower-to-upper dissolve has reverse=0", at(8040) == "0", json.dumps(reverse_at))
+        r.check("14. saved project: the forced dissolve has reverse=1", at(7000) == "1", json.dumps(reverse_at))
+    except Exception as e:  # noqa: BLE001
+        r.bad("14. dissolve direction in the saved project", str(e))
+
+
 def review_checks(c, r, args, clip1, clip2, project_path, fps):
     tl = c.call("timeline_list")
     video_tracks = [t for t in tl["tracks"] if not t["audio"]]
@@ -715,6 +803,9 @@ def main():
     # ---- 13. regressions from the 2026-10-01 review -------------------------
     # One check per finding, against the reopened project.
     review_checks(c, r, args, clip1, clip2, project_path, fps)
+
+    # ---- 14. regressions found building a demo project ----------------------
+    demo_checks(c, r, clip2, project_path)
 
     # ---- error cases --------------------------------------------------------
     try:

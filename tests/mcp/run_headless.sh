@@ -23,7 +23,12 @@ REPO=$(cd "$(dirname "$0")/../.." && pwd)
 W=${1:?usage: run_headless.sh WORKDIR [PREFIX]}
 PREFIX=${2:-$HOME/.local/kdenliveAI}
 [ -x "$PREFIX/bin/kdenlive" ] || { echo "no installed kdenlive in $PREFIX (ninja -C build install)"; exit 2; }
-rm -rf "$W"; mkdir -p "$W"/{cfg,data,cache,media,out}
+# Another Kdenlive already serving the port would take every call, and the
+# suite would test that instance instead of the one it launches.
+if curl -sf -m 2 http://127.0.0.1:8395/health >/dev/null; then
+    echo "something already serves 127.0.0.1:8395 — stop it first"; exit 2
+fi
+rm -rf "$W"; mkdir -p "$W"/{cfg,data,cache,media,out,tmp}
 sh "$REPO/tests/mcp/make_media.sh" "$W/media" >/dev/null 2>&1 || { echo "make_media.sh failed"; exit 2; }
 printf "[startup]\nshowWelcome=false\n" > "$W/cfg/kdenliverc"
 cat > "$W/inner.sh" <<IN
@@ -31,6 +36,10 @@ cat > "$W/inner.sh" <<IN
 unset WAYLAND_DISPLAY
 export QT_QPA_PLATFORM=xcb XDG_SESSION_TYPE=x11
 export XDG_CONFIG_HOME=$W/cfg XDG_DATA_HOME=$W/data XDG_CACHE_HOME=$W/cache
+# Kdenlive's startup lock (QDir::temp()/kdenlivelock) marks the next start
+# as "crashed on last start" when this instance is killed; a private TMPDIR
+# keeps that from reaching the desktop Kdenlive.
+export TMPDIR=$W/tmp
 export XDG_DATA_DIRS=$PREFIX/share:/usr/local/share:/usr/share
 export QT_QUICK_CONTROLS_STYLE=Fusion
 export PATH=$PREFIX/bin:\$PATH
