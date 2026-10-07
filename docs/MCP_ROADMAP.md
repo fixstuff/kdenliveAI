@@ -165,6 +165,7 @@ read off the pixels.
   same frame rate. A frame-rate change is refused: the dialog saves and
   reloads the project for it (`ProjectManager::saveWithUpdatedProfile`),
   which needs a file and a reload path not built yet. **Open.**
+- (Frame-rate changes: see "Still open", item 3, now done.)
 - Untested line: after a profile change it calls `slotResetProfiles` (reload
   all producers), as the dialog does. A mutant without it survived every
   check tried (frame size, a smaller clip filling the bigger frame, render
@@ -231,7 +232,12 @@ read off the pixels.
 2. **Parameters not yet writable** (phase 1): the rotoscoping spline is done
    (masks as pixel polygons, fixed or keyframed; P1b 7/7, mutants 3/3). Still
    open: the fake rect/point parameters (only Vignette uses them).
-3. **A frame-rate change** in project_settings_set (phase 8).
+3. **A frame-rate change** in project_settings_set (phase 8): done, through
+   Kdenlive's own converter (saveWithUpdatedProfile), its questions refused
+   first. Found on the way: a Kdenlive crash. The monitor's refresh timer
+   fired with no current timeline, inside the next open (Monitor::
+   updateTimelineProducer). Now guarded at the source; the mutant without
+   the guard crashes every time.
 4. **Turning a clip's video off does not reach its uses already on the
    timeline** over MCP (phase 7 note). Check what the GUI does first.
 5. **Blocked, needs a decision (downloads):** speech-to-text (Whisper or Vosk

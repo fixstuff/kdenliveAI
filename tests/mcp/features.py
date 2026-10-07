@@ -896,9 +896,33 @@ def phase8(c, r, shots, out, media_dir):
         rdims = probe(render_hd, "stream=width,height")["streams"][0] if st.get("success") else {}
         r.check(P + "the 640x360 clip still fills the 1280x720 frame", corner > 30, f"bottom-right luma {corner:.0f}")
         r.check(P + "and renders at 1280x720", (rdims.get("width"), rdims.get("height")) == (1280, 720), json.dumps(rdims))
-    p30 = next((p for p in c.call("profile_list", {"fps": 30})["profiles"]), None)
-    if p30:
-        expect_error(r, P + "a frame-rate change is refused", lambda: c.call("project_settings_set", {"profile": p30["id"]}), "frame rate")
+    # A frame-rate change: Kdenlive writes a converted copy and opens it.
+    c.call("project_new", {"width": 640, "height": 360, "fps": 25, "discard_changes": True})
+    v25 = video_track(c)
+    c.call("bin_add", {"paths": [str(media_dir / "clip1.mp4")]})
+    clip1 = next(cl["id"] for cl in c.call("bin_list")["clips"] if cl.get("path", "").endswith("clip1.mp4"))
+    c.call("clip_insert", {"bin_id": clip1, "track_id": v25, "position": 0})
+    c.call("guide_add", {"position": 50, "comment": "two seconds"})
+    p50 = next((p for p in c.call("profile_list", {"fps": 50})["profiles"] if p["width"] == 1280 and p["height"] == 720), None)
+    if p50 is None:
+        r.bad(P + "profile_list has a 1280x720 50 fps profile", "none")
+    else:
+        expect_error(r, P + "a frame-rate change needs the project saved", lambda: c.call("project_settings_set", {"profile": p50["id"]}), "unsaved")
+        src = out / "p8fps.kdenlive"
+        c.call("project_save", {"path": str(src)})
+        res = c.call("project_settings_set", {"profile": p50["id"]})
+        info = c.call("project_info")
+        clips = [cl for t in c.call("timeline_list")["tracks"] if not t["audio"] for cl in t.get("clips", [])]
+        guides = [g["position"] for g in c.call("guide_list")["guides"]]
+        r.check(P + "frame-rate change: a converted copy is opened", res.get("converted_project", "").endswith("p8fps-5000.kdenlive")
+                and abs(info["fps"] - 50) < 0.01, json.dumps(res)[:200])
+        # Kdenlive's conversion maps out point 124 to 248: 249 frames.
+        r.check(P + "the 5 s clip is still 5 s (250 frames, give or take Kdenlive's rounding) and the guide moved to frame 100",
+                clips and abs(clips[0]["duration"] - 250) <= 1 and guides == [100], json.dumps([clips[:1], guides]))
+        c.call("project_open", {"path": str(src), "discard_changes": True})
+        expect_error(r, P + "an existing converted copy needs overwrite", lambda: c.call("project_settings_set", {"profile": p50["id"]}), "pass overwrite: true")
+        res = c.call("project_settings_set", {"profile": p50["id"], "overwrite": True})
+        r.check(P + "overwrite replaces it", abs(c.call("project_info")["fps"] - 50) < 0.01, json.dumps(res)[:200])
     expect_error(r, P + "an unknown profile", lambda: c.call("project_settings_set", {"profile": "no_such_profile"}), "unknown profile")
 
     # -- render options -------------------------------------------------------------

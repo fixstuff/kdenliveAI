@@ -18,6 +18,7 @@ SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
 #include "doc/docundostack.hpp"
 #include "doc/documentchecker.h"
 #include "doc/kthumb.h"
+#include "utils/qstringutils.h"
 #include "doc/kdenlivedoc.h"
 #include "mainwindow.h"
 #include "jobs/filtertask.h"
@@ -5019,13 +5020,44 @@ bool AiCommands::cmdProjectSettingsSet(const QJsonObject &command, QJsonObject &
         const double oldFps = pCore->getCurrentProfile()->fps();
         const double newFps = ProfileRepository::get()->getProfile(newProfile)->fps();
         if (!qFuzzyCompare(oldFps, newFps)) {
-            // The dialog saves the project with the new profile and reloads
-            // it (ProjectManager::saveWithUpdatedProfile), which asks where
-            // to save. Not offered here yet.
-            error = QStringLiteral("changing the frame rate (%1 to %2 fps) means saving and reloading the project; not offered yet. Nothing changed.")
-                        .arg(oldFps)
-                        .arg(newFps);
-            return false;
+            // A frame-rate change is what the dialog does through
+            // ProjectManager::saveWithUpdatedProfile: write a converted copy
+            // (<name>-<fps*100>.kdenlive beside the project, or a temporary
+            // file for a never-saved one; clip lengths and guides rescaled)
+            // and open it. Its questions are refused here first: unsaved
+            // changes, an existing converted file.
+            if (!meta.isEmpty() || !proxy.isEmpty()) {
+                error = QStringLiteral("a frame-rate change reopens the project; change metadata or proxy settings in a separate call");
+                return false;
+            }
+            if (doc->isModified()) {
+                error = QStringLiteral("the project has unsaved changes; save it first (project_save): a frame-rate change saves a converted copy and opens it");
+                return false;
+            }
+            const QString current = doc->url().toLocalFile();
+            const QString converted =
+                current.isEmpty() ? QString() : QStringUtils::appendToFilename(current, QStringLiteral("-%1").arg(int(newFps * 100)));
+            if (!converted.isEmpty() && QFile::exists(converted)) {
+                if (!command.value(QStringLiteral("overwrite")).toBool(false)) {
+                    error = QStringLiteral("%1 already exists; pass overwrite: true to replace it with the converted project").arg(converted);
+                    return false;
+                }
+                QFile::remove(converted);
+            }
+            ProjectManager::Unattended unattended;
+            {
+                UnattendedScope scope(pCore->projectManager(), unattended);
+                pCore->projectManager()->saveWithUpdatedProfile(newProfile);
+            }
+            if (!qFuzzyCompare(pCore->getCurrentFps(), newFps)) {
+                error = QStringLiteral("Kdenlive did not change the frame rate");
+                if (!unattended.notAsked.isEmpty()) {
+                    error += QStringLiteral(": ") + unattended.notAsked.join(QStringLiteral("; "));
+                }
+                return false;
+            }
+            result[QStringLiteral("converted_project")] = pCore->currentDoc()->url().toLocalFile();
+            return cmdProjectSettingsGet(QJsonObject(), result, error);
         }
     }
     if (meta.isEmpty() && docProps.isEmpty() && newProfile.isEmpty()) {
@@ -6228,12 +6260,15 @@ QJsonArray AiCommands::toolSpecs()
     tools << toolSpec("project_settings_set",
                       "Change project settings as the Project Settings dialog does (not undo steps there either; the "
                       "project is marked modified). metadata: name -> text, null removes it. proxy: enabled, auto, "
-                      "min_size, auto_images, image_min_size. profile: a profile id from profile_list with the same "
-                      "frame rate (a frame-rate change would save and reload the project, and is refused). Everything is "
-                      "checked first.",
+                      "min_size, auto_images, image_min_size. profile: a profile id from profile_list. A different frame "
+                      "rate is what the dialog does too: a converted copy of the saved project (name-<fps x 100>, clip "
+                      "lengths and guides rescaled) is written and opened, returned as converted_project; it needs the "
+                      "project saved, on its own in the call, and overwrite: true to replace an existing copy. "
+                      "Everything is checked first.",
                       {{"metadata", "object", "e.g. {\"title\": ..., \"author\": ..., \"copyright\": ...}", false, objectSchema()},
                        {"proxy", "object", "proxy settings to change", false, objectSchema()},
-                       {"profile", "string", "a profile id"}});
+                       {"profile", "string", "a profile id"},
+                       {"overwrite", "boolean", "frame-rate change: replace an existing converted copy"}});
 
     tools << toolSpec("profile_list", "Kdenlive's video profiles (id, description, size, fps, progressive), optionally only one frame rate.",
                       {{"fps", "number", "only profiles at this frame rate"}});

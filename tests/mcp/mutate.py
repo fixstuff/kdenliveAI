@@ -183,6 +183,12 @@ MUTANTS["1b"] = [
     ("roto-only-first-keyframe", AI, "        return buildRoto(model, idx, masks, anim, error);", "        return buildRoto(model, idx, masks.mid(0, 1), anim, error);"),
 ]
 
+MUTANTS["8"] += [
+    ("fps-unsaved-unchecked", AI, "            if (doc->isModified()) {", "            if (false) {"),
+    ("fps-overwrite-unchecked", AI, "            if (!converted.isEmpty() && QFile::exists(converted)) {", "            if (false) {"),
+    ("monitor-refresh-unguarded", "src/monitor/monitor.cpp", "    if (!timeline || !pCore->currentDoc() || !timeline->model()) {\n        return;\n    }\n", ""),
+]
+
 MUTANTS["12"] = [
     ("no-input-blocker", AI, "    const UserInputBlocker blockInput;\n", ""),
 ]

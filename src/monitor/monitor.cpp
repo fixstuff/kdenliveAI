@@ -3121,10 +3121,20 @@ void Monitor::requestSeekIfVisible(int pos)
 
 void Monitor::updateTimelineProducer()
 {
+    // kdenliveAI: this slot runs from refreshMonitorTimer, a 250 ms single
+    // shot armed when a timeline opens. If a project is replaced meanwhile,
+    // it can fire inside the next open's event processing, while there is no
+    // current timeline (getCurrentTimeline() is null) and crashed here (seen
+    // 2026-10-07: project_open then a frame-rate change). The new timeline
+    // arms its own timer, so there is nothing to do now.
+    TimelineWidget *timeline = pCore->window() ? pCore->window()->getCurrentTimeline() : nullptr;
+    if (!timeline || !pCore->currentDoc() || !timeline->model()) {
+        return;
+    }
     const QUuid sequenceUuid = pCore->currentTimelineId();
     int position = pCore->currentDoc()->getSequenceProperty(sequenceUuid, QStringLiteral("position"), QString::number(0)).toInt();
-    QMetaObject::invokeMethod(this, "setProducer", Q_ARG(QUuid, sequenceUuid),
-                              Q_ARG(std::shared_ptr<Mlt::Producer>, pCore->window()->getCurrentTimeline()->model()->producer()), Q_ARG(int, position));
+    QMetaObject::invokeMethod(this, "setProducer", Q_ARG(QUuid, sequenceUuid), Q_ARG(std::shared_ptr<Mlt::Producer>, timeline->model()->producer()),
+                              Q_ARG(int, position));
 }
 
 void Monitor::setProducer(const QUuid uuid, std::shared_ptr<Mlt::Producer> producer, int pos)
