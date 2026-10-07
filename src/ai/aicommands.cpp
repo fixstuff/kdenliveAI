@@ -19,6 +19,7 @@ SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
 #include "doc/documentchecker.h"
 #include "doc/kdenlivedoc.h"
 #include "mainwindow.h"
+#include "jobs/filtertask.h"
 #include "otio/otioexport.h"
 #include "otio/otioimport.h"
 #include <opentimelineio/externalReference.h>
@@ -1499,6 +1500,7 @@ bool AiCommands::execute(const QJsonObject &command, QJsonObject &result, QStrin
         {QStringLiteral("effect_keyframes"), &AiCommands::cmdEffectKeyframes},
         {QStringLiteral("effect_enable"), &AiCommands::cmdEffectEnable},
         {QStringLiteral("effect_move"), &AiCommands::cmdEffectMove},
+        {QStringLiteral("effect_analyse"), &AiCommands::cmdEffectAnalyse},
         {QStringLiteral("audio_fade"), &AiCommands::cmdAudioFade},
         {QStringLiteral("clip_volume"), &AiCommands::cmdClipVolume},
         {QStringLiteral("composition_add"), &AiCommands::cmdCompositionAdd},
@@ -3990,6 +3992,137 @@ bool AiCommands::cmdEffectEnable(const QJsonObject &command, QJsonObject &result
     return true;
 }
 
+// ===========================================================================
+// effect analysis (motion tracking and other analysed effects)
+//
+// What an effect's "Analyse" button does (ButtonParamWidget): run the
+// effect's filter job (FilterTask) over the item with its current settings,
+// and store the result in the effect's key parameter (for the motion tracker,
+// the tracked rectangle as keyframes). The result lands through
+// AssetParameterModel::setParametersFromTask, an undo step.
+// ===========================================================================
+
+bool AiCommands::cmdEffectAnalyse(const QJsonObject &command, QJsonObject &result, QString &error)
+{
+    int clipId = -1;
+    std::shared_ptr<EffectItemModel> effect = effectAt(command, clipId, error);
+    if (!effect) {
+        return false;
+    }
+    QModelIndex jobIdx;
+    for (int row = 0; row < effect->rowCount() && !jobIdx.isValid(); ++row) {
+        const QModelIndex idx = effect->index(row, 0);
+        if (paramType(effect, idx) == ParamType::Filterjob) {
+            jobIdx = idx;
+        }
+    }
+    if (!jobIdx.isValid()) {
+        error = QStringLiteral("%1 has nothing to analyse (no analysis job)").arg(effect->getAssetId());
+        return false;
+    }
+    const QVariantList filterData = effect->data(jobIdx, AssetParameterModel::FilterJobParamsRole).toList();
+    const QStringList addedParams = effect->data(jobIdx, AssetParameterModel::FilterParamsRole).toString().split(QLatin1Char(' '), Qt::SkipEmptyParts);
+    const QStringList consumerParams =
+        effect->data(jobIdx, AssetParameterModel::FilterConsumerParamsRole).toString().split(QLatin1Char(' '), Qt::SkipEmptyParts);
+    QString keyParam;
+    QString keyDefault;
+    std::unordered_map<QString, QString> fData;
+    for (const QVariant &element : filterData) {
+        const QStringList d = element.toStringList();
+        if (d.size() == 2) {
+            fData.insert({d.at(0), d.at(1)});
+            if (d.at(0) == QLatin1String("key")) {
+                keyParam = d.at(1);
+            } else if (d.at(0) == QLatin1String("keydefault")) {
+                keyDefault = d.at(1);
+            }
+        }
+    }
+    const QString service = effect->getParam(QStringLiteral("mlt_service"));
+    const bool isTracker = service == QLatin1String("opencv.tracker") || effect->getAssetId() == QLatin1String("opencv.tracker");
+
+    // The tracker starts from a rectangle: the one given, or the first
+    // keyframe of its results, or the effect's default (as the button does).
+    QString initialRect;
+    if (isTracker) {
+        if (command.contains(QStringLiteral("rect"))) {
+            const QStringList parts = command.value(QStringLiteral("rect")).toString().split(QLatin1Char(' '), Qt::SkipEmptyParts);
+            bool ok = parts.size() == 4;
+            for (const QString &part : parts) {
+                bool partOk = false;
+                part.toInt(&partOk);
+                ok = ok && partOk;
+            }
+            if (!ok) {
+                error = QStringLiteral("rect must be \"x y width height\" in pixels, the area to follow on the item's first frame");
+                return false;
+            }
+            initialRect = parts.join(QLatin1Char(' '));
+        } else {
+            initialRect = effect->getParam(keyParam);
+            if (initialRect.contains(QLatin1Char('='))) {
+                initialRect = initialRect.section(QLatin1Char('='), 1);
+            }
+            initialRect = initialRect.section(QLatin1Char(';'), 0, 0);
+            if (initialRect.isEmpty() || initialRect.contains(QLatin1Char('%'))) {
+                error = QStringLiteral("give rect: \"x y width height\" in pixels, the area to follow on the item's first frame");
+                return false;
+            }
+        }
+    }
+    std::unordered_map<QString, QVariant> fParams;
+    for (const auto &param : effect->getAllParameters()) {
+        if (param.first == keyParam || (isTracker && param.first == QLatin1String("rect"))) {
+            continue;
+        }
+        fParams.insert({param.first, param.second});
+    }
+    if (isTracker) {
+        fParams.insert({QStringLiteral("rect"), initialRect});
+    }
+    for (const QString &p : addedParams) {
+        if (p.contains(QLatin1Char('='))) {
+            fParams.insert({p.section(QLatin1Char('='), 0, 0), p.section(QLatin1Char('='), 1)});
+        }
+    }
+    const ObjectId owner = effect->getOwnerId();
+    QString binId;
+    int in = -1;
+    int out = -1;
+    if (owner.type == KdenliveObjectType::TimelineClip) {
+        binId = pCore->getTimelineClipBinId(owner);
+        in = pCore->getItemIn(owner);
+        out = in + pCore->getItemDuration(owner);
+    } else {
+        binId = QStringLiteral("-1");
+        in = 0;
+        out = pCore->getItemDuration(owner);
+    }
+    const QString before = effect->getParam(keyParam);
+    FilterTask::start(owner, binId, effect, service, in, out, fParams, fData, consumerParams, nullptr);
+    const int timeoutMs = qMax(0, command.contains(QStringLiteral("timeout_ms")) ? command.value(QStringLiteral("timeout_ms")).toInt() : 120000);
+    QElapsedTimer timer;
+    timer.start();
+    // Running, then the result applied on this thread (a queued call).
+    while ((pCore->taskManager.hasPendingJob(owner, AbstractTask::FILTERCLIPJOB) || effect->getParam(keyParam) == before) && timer.elapsed() < timeoutMs) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
+    }
+    if (effect->getParam(keyParam) == before) {
+        pCore->taskManager.discardJobs(owner, AbstractTask::FILTERCLIPJOB);
+        error = QStringLiteral("the analysis did not produce a result within %1 ms").arg(timeoutMs);
+        return false;
+    }
+    stampEffectTarget(command, result);
+    result[QStringLiteral("param")] = keyParam;
+    const QModelIndex keyIdx = paramIndex(effect, keyParam);
+    if (keyIdx.isValid() && paramKeyframable(paramType(effect, keyIdx))) {
+        result[QStringLiteral("keyframes")] = readKeyframes(effect, keyIdx);
+    } else {
+        result[QStringLiteral("value")] = effect->getParam(keyParam);
+    }
+    return true;
+}
+
 // ---- effect_move (goes after cmdEffectEnable) ----
 
 bool AiCommands::cmdEffectMove(const QJsonObject &command, QJsonObject &result, QString &error)
@@ -6252,6 +6385,15 @@ QJsonArray AiCommands::toolSpecs()
                       {{"clip_id", "integer", "id of the clip", true},
                        {"row", "integer", "the effect's row now", true},
                        {"to_row", "integer", "the row it should end up in", true}});
+
+    tools << toolSpec("effect_analyse",
+                      "Run an effect's analysis, as its Analyse button does, and wait for the result: for the Motion "
+                      "Tracker (opencv.tracker) that follows the area rect on the item's first frame and stores its "
+                      "path as keyframes of the effect's results (returned). The effect is named as in effect_params.",
+                      {{"clip_id", "integer", "a timeline clip"}, {"track_id", "integer", "or a track"}, {"master", "boolean", "or the master"},
+                       {"row", "integer", "the effect's row", true},
+                       {"rect", "string", "tracker: \"x y width height\" in pixels to follow, on the item's first frame"},
+                       {"timeout_ms", "integer", "how long to wait (default 120000)"}});
 
     tools << toolSpec("effect_enable", "Turn one effect on a clip off or back on, keeping its settings. One undo step.",
                       {{"clip_id", "integer", "id of the clip", true},

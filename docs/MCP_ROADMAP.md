@@ -47,7 +47,7 @@ Status: `todo` · `doing` · `done <commit>`.
 | 7 | Bin: folders, delete, rename, clip properties, proxies | done (see Log) |
 | 8 | Project settings after creation; render options (range, custom params) | done (see Log) |
 | 9 | `otio_import` (OpenTimelineIO interchange, the external render path) | done (see Log) |
-| 10 | Audio mixer (track volume/pan), multicam, speech-to-text, object tracking and masks: each assessed, built if feasible headless | doing: mixer, ranges, multicam, track/master effects done; tracking next; speech-to-text blocked |
+| 10 | Audio mixer (track volume/pan), multicam, speech-to-text, object tracking and masks: each assessed, built if feasible headless | done except speech-to-text (blocked: needs a model download, which needs a decision) |
 | 11 | Kdenlive's own startup prompts (crash splash, autosave recovery) answerable unattended | done (see Log) |
 | 12 | F5: unattended state scoped so a person's own File > Open is never auto-cancelled | done (see Log) |
 
@@ -149,7 +149,9 @@ read off the pixels.
   `requestBinClipDeletion` holds ProjectItemModel's lock;
   `TaskManager::discardJobs` then waits for the task, and
   `ClipLoadTask::abort` needs the same lock (`getClipByBinID`). Caught by
-  gdb (backtraces in the session scratch; root cause written here).
+  gdb: main thread in `TaskManager::discardJobs` (taskmanager.cpp:134) under
+  `requestBinClipDeletion`; a pool thread in `ClipLoadTask::abort` ->
+  `ProjectItemModel::getClipByBinID` waiting for the read lock.
   `bin_delete` now waits for the clips to be idle (`waitClipsIdle`). The
   GUI can still hit it by deleting a clip right after changing a property;
   an engine fix (`abort()` must not take the model lock) is still open.
@@ -216,6 +218,8 @@ read off the pixels.
 ## Log
 
 Newest first. One line per landed step: what, commit, test result.
+
+- 2026-10-07 phase 10 (tracking): effect_analyse (FilterTask, as the Analyse button). features P10track 6/6 (tracked path +20 px per 5 frames = the square's 100 px/s), e2e 86/86, mutants 3/3. mutate.py now deletes caught runs (the scratch tmpfs filled up once).
 
 - 2026-10-07 phase 10 (effects): every effect tool targets clip_id, track_id or master (effectStackFor). features P10fx 14/14 + P1/P2 still green (106/106 together), e2e 86/86, mutants 3/3.
 

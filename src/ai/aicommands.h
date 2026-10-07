@@ -141,6 +141,7 @@ private:
     static bool cmdEffectKeyframes(const QJsonObject &command, QJsonObject &result, QString &error);
     static bool cmdEffectEnable(const QJsonObject &command, QJsonObject &result, QString &error);
     static bool cmdEffectMove(const QJsonObject &command, QJsonObject &result, QString &error);
+    static bool cmdEffectAnalyse(const QJsonObject &command, QJsonObject &result, QString &error);
     static bool cmdAudioFade(const QJsonObject &command, QJsonObject &result, QString &error);
     static bool cmdClipVolume(const QJsonObject &command, QJsonObject &result, QString &error);
 

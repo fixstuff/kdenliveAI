@@ -1261,8 +1261,43 @@ def phase10fx(c, r, shots, out, media_dir):
     l1 = channel_level(render("p10fx_master.mp4"), 0)
     r.check(P + "rendered: the master volume effect takes 12 dB off", abs((l0 - l1) - 12) < 2.5, f"{l0:.1f} -> {l1:.1f} dB")
 
+# ---------------------------------------------------------------------------
+# Phase 10 (tracking): effect_analyse with the Motion Tracker
+# ---------------------------------------------------------------------------
 
-PHASES = {"1": phase1, "2": phase2, "3": phase3, "3b": phase3b, "4": phase4, "5": phase5, "6": phase6, "7": phase7, "8": phase8, "9": phase9, "10": phase10, "10fx": phase10fx, "12": phase12}
+def phase10track(c, r, shots, out, media_dir):
+    P = "P10track."
+    moving = out / "moving.mp4"
+    if not moving.exists():
+        # A white square moving right at 100 px/s on black, from x=20.
+        subprocess.run([FFMPEG, "-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=black:s=640x360:r=25:d=4",
+                        "-f", "lavfi", "-i", "color=c=white:s=60x60:r=25:d=4", "-filter_complex", "[0][1]overlay=x='20+t*100':y=150",
+                        "-c:v", "libx264", "-pix_fmt", "yuv420p", str(moving)],
+                       check=True, timeout=60)
+    c.call("project_new", {"width": 640, "height": 360, "fps": 25, "discard_changes": True})
+    v = video_track(c)
+    c.call("bin_add", {"paths": [str(moving)]})
+    bin_id = next(cl["id"] for cl in c.call("bin_list")["clips"] if cl.get("path", "").endswith("moving.mp4"))
+    clip = c.call("clip_insert", {"bin_id": bin_id, "track_id": v, "position": 0})["clip_id"]
+    c.call("effect_add", {"clip_id": clip, "effect_id": "opencv.tracker"})
+    res = c.call("effect_analyse", {"clip_id": clip, "row": 0, "rect": "15 145 70 70", "timeout_ms": 120000})
+    keys = res.get("keyframes", [])
+    xs = [(k["frame"], int(str(k["value"]).split()[0])) for k in keys]
+    r.check(P + "the tracker returns its path as keyframes", len(keys) >= 5, json.dumps(keys)[:300])
+    at50 = next((x for f, x in xs if f >= 50), None)
+    r.check(P + "the path follows the square (about 100 px/s)", at50 is not None and 180 <= at50 <= 260 and xs[0][1] < 40,
+            json.dumps(xs[:12]))
+    p = next(q for q in c.call("effect_params", {"clip_id": clip, "row": 0})["params"] if q["name"] == "results")
+    r.check(P + "effect_params shows the tracked keyframes", len(p["keyframes"]) == len(keys))
+    c.call("undo")
+    p = next(q for q in c.call("effect_params", {"clip_id": clip, "row": 0})["params"] if q["name"] == "results")
+    r.check(P + "the analysis result is one undo step", len(p["keyframes"]) < len(keys), json.dumps(p["keyframes"])[:200])
+    c.call("effect_add", {"clip_id": clip, "effect_id": "brightness"})
+    expect_error(r, P + "an effect with nothing to analyse", lambda: c.call("effect_analyse", {"clip_id": clip, "row": 1}), "nothing to analyse")
+    expect_error(r, P + "a bad rect", lambda: c.call("effect_analyse", {"clip_id": clip, "row": 0, "rect": "1 2 3"}), "x y width height")
+
+
+PHASES = {"1": phase1, "2": phase2, "3": phase3, "3b": phase3b, "4": phase4, "5": phase5, "6": phase6, "7": phase7, "8": phase8, "9": phase9, "10": phase10, "10fx": phase10fx, "10track": phase10track, "12": phase12}
 
 
 def main():

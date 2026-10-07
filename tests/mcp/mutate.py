@@ -14,6 +14,7 @@ restored exactly afterwards, whatever happens. The real build is rebuilt at
 the end. Results are appended to SCRATCH_DIR/log.txt.
 """
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -161,6 +162,14 @@ MUTANTS["10fx"] = [
     ("track-kind-unchecked", AI, "        if (audioEffect != audioTrack) {", "        if (false) {"),
 ]
 
+MUTANTS["10track"] = [
+    ("analyse-ignores-rect", AI, "        fParams.insert({QStringLiteral(\"rect\"), initialRect});\n", ""),
+    ("analyse-does-not-wait", AI,
+     "    while ((pCore->taskManager.hasPendingJob(owner, AbstractTask::FILTERCLIPJOB) || effect->getParam(keyParam) == before) && timer.elapsed() < timeoutMs) {",
+     "    while (false) {"),
+    ("analyse-short-range", AI, "        out = in + pCore->getItemDuration(owner);", "        out = in + 10;"),
+]
+
 MUTANTS["12"] = [
     ("no-input-blocker", AI, "    const UserInputBlocker blockInput;\n", ""),
 ]
@@ -223,9 +232,13 @@ def main():
             log(f"{name}: {verdict} rc={t.returncode} fails={len(fails)}")
             for line in fails[:5]:
                 log("   " + line[:200])
+            if verdict.startswith("CAUGHT"):
+                # Each run leaves hundreds of MB; a survivor's run is kept to study.
+                shutil.rmtree(scratch / f"w-{name}", ignore_errors=True)
         finally:
             path.write_text(orig)
     b = subprocess.run(["nice", "-n", "19", "ninja", "-C", "build", "-j4", "install"], cwd=REPO, capture_output=True, text=True)
+    shutil.rmtree(prefix, ignore_errors=True)
     log(f"source restored; real build reinstalled rc={b.returncode}; survivors={survived}")
     return 1 if survived else 0
 
