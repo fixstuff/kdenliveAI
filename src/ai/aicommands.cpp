@@ -1345,16 +1345,14 @@ bool buildTitleXml(const QJsonObject &command, int duration, QString &xml, QStri
         }
         ++z;
     }
+    // One multi-argument arg(): chained .arg() calls would rescan the text
+    // already put in (a title saying "%1" would be rewritten).
     xml = QStringLiteral("<kdenlivetitle width=\"%1\" height=\"%2\" out=\"%3\">\n%4"
                          " <startviewport rect=\"0,0,%1,%2\"/>\n"
                          " <endviewport rect=\"0,0,%1,%2\"/>\n"
                          " <background color=\"%5\"/>\n"
                          "</kdenlivetitle>")
-              .arg(frame.width())
-              .arg(frame.height())
-              .arg(duration)
-              .arg(body)
-              .arg(background);
+              .arg(QString::number(frame.width()), QString::number(frame.height()), QString::number(duration), body, background);
     return true;
 }
 
@@ -1462,13 +1460,17 @@ protected:
     bool eventFilter(QObject *watched, QEvent *event) override
     {
         switch (event->type()) {
+        // Presses, moves and wheel are dropped; releases go through, so a
+        // drag or key a person began before the command ends normally
+        // instead of being left half-done (and nothing moves under the
+        // command meanwhile).
         case QEvent::KeyPress:
-        case QEvent::KeyRelease:
         case QEvent::ShortcutOverride:
         case QEvent::Shortcut:
         case QEvent::MouseButtonPress:
-        case QEvent::MouseButtonRelease:
         case QEvent::MouseButtonDblClick:
+        case QEvent::MouseMove:
+        case QEvent::HoverMove:
         case QEvent::Wheel:
         case QEvent::TouchBegin:
         case QEvent::TouchUpdate:
@@ -2299,17 +2301,14 @@ bool AiCommands::cmdBinDelete(const QJsonObject &command, QJsonObject &result, Q
             error = QStringLiteral("folder %1 is not empty; pass with_contents: true to delete it with everything in it. Nothing was deleted").arg(id);
             return false;
         }
-        if (item->isIncludedInTimeline() && !fromTimeline) {
-            error = QStringLiteral("bin id %1 is used on the timeline; pass remove_from_timeline: true to delete those uses too. Nothing was deleted")
-                        .arg(id);
-            return false;
-        }
         if (!items.contains(item)) {
             items << item;
         }
     }
-    // Every clip that goes, including those inside doomed folders, must be
-    // idle first (see waitClipsIdle: deleting a loading clip deadlocks).
+    // Every clip that goes, including those inside doomed folders. A folder
+    // reports nothing about its contents itself (isIncludedInTimeline is
+    // false for a folder), so the checks Bin::slotDeleteClip makes on the
+    // whole subtree are made here on each clip.
     QStringList affected;
     for (const QString &clipId : bin->getAllClipIds()) {
         for (std::shared_ptr<AbstractProjectItem> p = bin->getItemByBinId(clipId); p; p = p->parent()) {
@@ -2319,6 +2318,24 @@ bool AiCommands::cmdBinDelete(const QJsonObject &command, QJsonObject &result, Q
             }
         }
     }
+    for (const QString &clipId : std::as_const(affected)) {
+        std::shared_ptr<ProjectClip> clip = bin->getClipByBinID(clipId);
+        if (!clip) {
+            continue;
+        }
+        if (clip->clipType() == ClipType::Timeline) {
+            error = QStringLiteral("bin id %1 is a sequence (a timeline); deleting one cannot be undone in Kdenlive and is not offered here. Nothing was deleted")
+                        .arg(clipId);
+            return false;
+        }
+        if (clip->isIncludedInTimeline() && !fromTimeline) {
+            error = QStringLiteral("bin id %1 is used on the timeline; pass remove_from_timeline: true to delete those uses too. Nothing was deleted")
+                        .arg(clipId);
+            return false;
+        }
+    }
+    // Every clip that goes must be idle first (see waitClipsIdle: deleting a
+    // loading clip deadlocks).
     if (!waitClipsIdle(affected, 15000)) {
         error = QStringLiteral("a clip to delete is still loading or building thumbnails; retry in a moment. Nothing was deleted");
         return false;
@@ -4232,18 +4249,28 @@ bool AiCommands::cmdEffectAnalyse(const QJsonObject &command, QJsonObject &resul
         in = 0;
         out = pCore->getItemDuration(owner);
     }
-    const QString before = effect->getParam(keyParam);
+    const int undoBefore = pCore->undoStack()->index();
     FilterTask::start(owner, binId, effect, service, in, out, fParams, fData, consumerParams, nullptr);
     const int timeoutMs = qMax(0, command.contains(QStringLiteral("timeout_ms")) ? command.value(QStringLiteral("timeout_ms")).toInt() : 120000);
     QElapsedTimer timer;
     timer.start();
-    // Running, then the result applied on this thread (a queued call).
-    while ((pCore->taskManager.hasPendingJob(owner, AbstractTask::FILTERCLIPJOB) || effect->getParam(keyParam) == before) && timer.elapsed() < timeoutMs) {
+    // Done when the job has finished and its result has been applied (a
+    // queued setParametersFromTask, which pushes an undo entry, even when
+    // the result equals the old value). A job that ends without one failed.
+    auto applied = [undoBefore]() { return pCore->undoStack()->index() != undoBefore; };
+    while (pCore->taskManager.hasPendingJob(owner, AbstractTask::FILTERCLIPJOB) && !applied() && timer.elapsed() < timeoutMs) {
         QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
     }
-    if (effect->getParam(keyParam) == before) {
+    QElapsedTimer settle;
+    settle.start();
+    while (!applied() && settle.elapsed() < 1000 && timer.elapsed() < timeoutMs) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+    }
+    if (!applied()) {
+        const bool running = pCore->taskManager.hasPendingJob(owner, AbstractTask::FILTERCLIPJOB);
         pCore->taskManager.discardJobs(owner, AbstractTask::FILTERCLIPJOB);
-        error = QStringLiteral("the analysis did not produce a result within %1 ms").arg(timeoutMs);
+        error = running ? QStringLiteral("the analysis did not finish within %1 ms").arg(timeoutMs)
+                        : QStringLiteral("the analysis failed (Kdenlive's status bar says why); nothing changed");
         return false;
     }
     stampEffectTarget(command, result);
@@ -5039,19 +5066,39 @@ bool AiCommands::cmdProjectSettingsSet(const QJsonObject &command, QJsonObject &
                 return false;
             }
             const QString current = doc->url().toLocalFile();
-            const QString converted =
-                current.isEmpty() ? QString() : QStringUtils::appendToFilename(current, QStringLiteral("-%1").arg(int(newFps * 100)));
-            if (!converted.isEmpty() && QFile::exists(converted)) {
+            if (current.isEmpty()) {
+                // Kdenlive converts from the saved file; an unmodified, never
+                // saved project has none (its converter then fails on "").
+                error = QStringLiteral("the project has never been saved; save it first (project_save with a path)");
+                return false;
+            }
+            const QString converted = QStringUtils::appendToFilename(current, QStringLiteral("-%1").arg(int(newFps * 100)));
+            QString backup;
+            if (QFile::exists(converted)) {
                 if (!command.value(QStringLiteral("overwrite")).toBool(false)) {
                     error = QStringLiteral("%1 already exists; pass overwrite: true to replace it with the converted project").arg(converted);
                     return false;
                 }
-                QFile::remove(converted);
+                // Kept aside until the conversion has worked, put back if not.
+                backup = converted + QStringLiteral(".kdenliveai-backup");
+                QFile::remove(backup);
+                if (!QFile::rename(converted, backup)) {
+                    error = QStringLiteral("cannot move the existing %1 aside; nothing changed").arg(converted);
+                    return false;
+                }
             }
             ProjectManager::Unattended unattended;
             {
                 UnattendedScope scope(pCore->projectManager(), unattended);
                 pCore->projectManager()->saveWithUpdatedProfile(newProfile);
+            }
+            if (!backup.isEmpty()) {
+                if (qFuzzyCompare(pCore->getCurrentFps(), newFps)) {
+                    QFile::remove(backup);
+                } else {
+                    QFile::remove(converted);
+                    QFile::rename(backup, converted);
+                }
             }
             if (!qFuzzyCompare(pCore->getCurrentFps(), newFps)) {
                 error = QStringLiteral("Kdenlive did not change the frame rate");
@@ -5916,6 +5963,16 @@ bool AiCommands::cmdRenderStart(const QJsonObject &command, QJsonObject &result,
     if (in >= 0 && out >= 0 && out <= in) {
         error = QStringLiteral("out must be after in");
         return false;
+    }
+    if (in >= 0 && out < 0) {
+        std::shared_ptr<TimelineItemModel> renderTimeline = currentTimeline(error);
+        if (!renderTimeline) {
+            return false;
+        }
+        if (in >= renderTimeline->duration()) {
+            error = QStringLiteral("in (frame %1) is past the end of the project (%2 frames)").arg(in).arg(renderTimeline->duration());
+            return false;
+        }
     }
     if (in >= 0 || out >= 0) {
         request.setBounds(in, out);

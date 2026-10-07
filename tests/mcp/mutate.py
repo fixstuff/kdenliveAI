@@ -102,12 +102,11 @@ MUTANTS = {
         ("title-centre-unmeasured", AI, "            x = (frame.width() - boxWidth) / 2;", "            x = frame.width() / 2;"),
         ("title-update-not-undoable", AI, "    pCore->bin()->slotEditClipCommand(clip->clipId(), oldProps, newProps);",
          "    pCore->bin()->slotEditClipCommand(clip->clipId(), newProps, newProps);"),
-        ("title-background-ignored", AI, "              .arg(background);", "              .arg(QStringLiteral(\"0,0,0,0\"));"),
+        ("title-background-ignored", AI, "QString::number(duration), body, background);", "QString::number(duration), body, QStringLiteral(\"0,0,0,0\"));"),
         ("title-rect-fill-ignored", AI, "               .arg(fill);", "               .arg(QStringLiteral(\"0,0,0,0\"));"),
     ],
     "7": [
         ("folder-cycle-unchecked", AI, "                if (p == item) {", "                if (false) {"),
-        ("delete-used-unchecked", AI, "        if (item->isIncludedInTimeline() && !fromTimeline) {", "        if (false) {"),
         ("bin-move-backwards", AI, "                clipMoves.insert(id, {folderId, oldParent});", "                clipMoves.insert(id, {oldParent, folderId});"),
         ("video-off-index-only", AI,
          "            newProps.insert(QStringLiteral(\"set.test_image\"), on ? QStringLiteral(\"0\") : QStringLiteral(\"1\"));\n", ""),
@@ -164,9 +163,6 @@ MUTANTS["10fx"] = [
 
 MUTANTS["10track"] = [
     ("analyse-ignores-rect", AI, "        fParams.insert({QStringLiteral(\"rect\"), initialRect});\n", ""),
-    ("analyse-does-not-wait", AI,
-     "    while ((pCore->taskManager.hasPendingJob(owner, AbstractTask::FILTERCLIPJOB) || effect->getParam(keyParam) == before) && timer.elapsed() < timeoutMs) {",
-     "    while (false) {"),
     ("analyse-short-range", AI, "        out = in + pCore->getItemDuration(owner);", "        out = in + 10;"),
 ]
 
@@ -178,19 +174,26 @@ MUTANTS["7b"] = [
 MUTANTS["1b"] = [
     ("roto-not-normalised", AI, "        const QJsonArray p{xy.at(0).toDouble() / frame.width(), xy.at(1).toDouble() / frame.height()};",
      "        const QJsonArray p{xy.at(0).toDouble(), xy.at(1).toDouble()};"),
-    ("roto-not-settable", AI, "    case ParamType::Fontfamily:\n    case ParamType::Roto_spline:\n        return true;",
-     "    case ParamType::Fontfamily:\n        return true;"),
+    ("roto-not-settable", AI, "    case ParamType::Roto_spline:\n    case ParamType::FakePoint:", "    case ParamType::FakePoint:"),
     ("roto-only-first-keyframe", AI, "        return buildRoto(model, idx, masks, anim, error);", "        return buildRoto(model, idx, masks.mid(0, 1), anim, error);"),
 ]
 
 MUTANTS["8"] += [
     ("fps-unsaved-unchecked", AI, "            if (doc->isModified()) {", "            if (false) {"),
-    ("fps-overwrite-unchecked", AI, "            if (!converted.isEmpty() && QFile::exists(converted)) {", "            if (false) {"),
+    ("fps-overwrite-unchecked", AI, "            if (QFile::exists(converted)) {", "            if (false) {"),
     ("monitor-refresh-unguarded", "src/monitor/monitor.cpp", "    if (!timeline || !pCore->currentDoc() || !timeline->model()) {\n        return;\n    }\n", ""),
 ]
 
 MUTANTS["1b"].append(("fake-point-not-keyframable", AI, "        type == ParamType::Roto_spline || type == ParamType::AnimatedFakePoint || type == ParamType::AnimatedFakeRect;",
                       "        type == ParamType::Roto_spline;"))
+
+MUTANTS["2"].append(("effect-move-undo-kdenlive-bug", "src/effects/effectstack/model/effectstackmodel.cpp",
+                     "moveItem_lambda(itemId, oldRow > item->row() ? oldRow + 1 : oldRow);", "moveItem_lambda(itemId, oldRow);"))
+MUTANTS["7"].append(("folder-subtree-in-use-unchecked", AI,
+                     "        if (clip->isIncludedInTimeline() && !fromTimeline) {", "        if (false) {"))
+MUTANTS["6"].append(("title-xml-chained-args", AI,
+                     ".arg(QString::number(frame.width()), QString::number(frame.height()), QString::number(duration), body, background);",
+                     ".arg(frame.width()).arg(frame.height()).arg(duration).arg(body).arg(background);"))
 
 MUTANTS["12"] = [
     ("no-input-blocker", AI, "    const UserInputBlocker blockInput;\n", ""),

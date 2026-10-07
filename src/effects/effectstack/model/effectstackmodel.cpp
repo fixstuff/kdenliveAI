@@ -1313,7 +1313,11 @@ bool EffectStackModel::moveEffectWithUndo(int destRow, const std::shared_ptr<Abs
     Fun local_redo = moveItem_lambda(itemId, destRow);
     bool res = local_redo();
     if (res) {
-        Fun local_undo = moveItem_lambda(itemId, oldRow);
+        // kdenliveAI: moveItem_lambda puts the item before whatever is at the
+        // row given. After an upward move the item sits above its old row, so
+        // putting it back needs the row after it; with oldRow the undo of an
+        // upward move did nothing ([A,B] -> [B,A] stayed [B,A], 2026-10-07).
+        Fun local_undo = moveItem_lambda(itemId, oldRow > item->row() ? oldRow + 1 : oldRow);
         Fun update_redo = [this, row = destRow > oldRow ? destRow - 1 : destRow]() {
             setActiveEffect(row);
             Q_EMIT this->customDataChanged(QModelIndex(), QModelIndex(), {TimelineModel::EffectNamesRole, TimelineModel::EffectCountRole});

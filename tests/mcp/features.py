@@ -319,6 +319,12 @@ def phase2(c, r, shots, out, media_dir):
     c.call("undo")
     order = [e["effect_id"] for e in c.call("clip_effects", {"clip_id": white})["effects"]]
     r.check(P + "effect_move is one undo step", order == ["brightness", "qtblend"], json.dumps(order))
+    c.call("effect_move", {"clip_id": white, "row": 1, "to_row": 0})
+    up = [e["effect_id"] for e in c.call("clip_effects", {"clip_id": white})["effects"]]
+    c.call("undo")
+    back = [e["effect_id"] for e in c.call("clip_effects", {"clip_id": white})["effects"]]
+    r.check(P + "an upward effect_move undoes too (a Kdenlive undo bug, fixed)", up == ["qtblend", "brightness"] and back == ["brightness", "qtblend"],
+            json.dumps([up, back]))
     expect_error(r, P + "effect_move refuses a row past the end",
                  lambda: c.call("effect_move", {"clip_id": white, "row": 0, "to_row": 2}), "to_row")
 
@@ -701,6 +707,10 @@ def phase6(c, r, shots, out, media_dir):
         expect_error(r, P + "bin_add_title refuses " + label, lambda args=args: c.call("bin_add_title", dict(args, duration=25)), needle)
     r.check(P + "refusals added nothing to the bin", len(c.call("bin_list")["clips"]) == count)
 
+    pct = c.call("bin_add_title", {"duration": 25, "items": [dict(word, text="Step %1 of %2")], "background": "#102030"})["bin_id"]
+    xml = c.call("title_get", {"bin_id": pct})["xml"]
+    r.check(P + "a title's text may contain %1", "Step %1 of %2" in xml and 'color="16,32,48,255"' in xml, xml[-300:])
+
     # -- title_get / title_update ---------------------------------------------
     bin_id, f = show([dict(word, h="left")])
     got = c.call("title_get", {"bin_id": bin_id})
@@ -816,6 +826,9 @@ def phase7(c, r, shots, out, media_dir):
     c.call("undo")
     on_tl = [cl for t in c.call("timeline_list")["tracks"] for cl in t.get("clips", [])]
     r.check(P + "bin_delete undoes, timeline uses too", bin_entry(c, c1) is not None and len(on_tl) == 2, json.dumps(on_tl)[:200])
+    expect_error(r, P + "a folder holding a clip in use needs remove_from_timeline", lambda: c.call("bin_delete", {"bin_ids": [f1], "with_contents": True}),
+                 "remove_from_timeline")
+    r.check(P + "that refusal kept the timeline use", len([cl for t in c.call("timeline_list")["tracks"] for cl in t.get("clips", [])]) == 2)
     # f1 holds f2, which holds both clips; clip1 is on the timeline, so both flags.
     c.call("bin_delete", {"bin_ids": [f1], "with_contents": True, "remove_from_timeline": True})
     r.check(P + "a folder deleted with its contents", bin_entry(c, c1) is None and bin_entry(c, c2) is None
@@ -898,6 +911,10 @@ def phase8(c, r, shots, out, media_dir):
         r.check(P + "and renders at 1280x720", (rdims.get("width"), rdims.get("height")) == (1280, 720), json.dumps(rdims))
     # A frame-rate change: Kdenlive writes a converted copy and opens it.
     c.call("project_new", {"width": 640, "height": 360, "fps": 25, "discard_changes": True})
+    p50x = next((p for p in c.call("profile_list", {"fps": 50})["profiles"]), None)
+    if p50x:
+        expect_error(r, P + "a never-saved project's frame rate needs a save first", lambda: c.call("project_settings_set", {"profile": p50x["id"]}),
+                     "never been saved")
     v25 = video_track(c)
     c.call("bin_add", {"paths": [str(media_dir / "clip1.mp4")]})
     clip1 = next(cl["id"] for cl in c.call("bin_list")["clips"] if cl.get("path", "").endswith("clip1.mp4"))
@@ -908,6 +925,7 @@ def phase8(c, r, shots, out, media_dir):
         r.bad(P + "profile_list has a 1280x720 50 fps profile", "none")
     else:
         expect_error(r, P + "a frame-rate change needs the project saved", lambda: c.call("project_settings_set", {"profile": p50["id"]}), "unsaved")
+        expect_error(r, P + "render in past the end is refused", lambda: c.call("render_start", {"output_path": str(out / "x.mp4"), "in": 100000}), "past the end")
         src = out / "p8fps.kdenlive"
         c.call("project_save", {"path": str(src)})
         res = c.call("project_settings_set", {"profile": p50["id"]})
@@ -1313,6 +1331,11 @@ def phase10track(c, r, shots, out, media_dir):
             json.dumps(xs[:12]))
     p = next(q for q in c.call("effect_params", {"clip_id": clip, "row": 0})["params"] if q["name"] == "results")
     r.check(P + "effect_params shows the tracked keyframes", len(p["keyframes"]) == len(keys))
+    started = time.time()
+    again = c.call("effect_analyse", {"clip_id": clip, "row": 0, "rect": "15 145 70 70", "timeout_ms": 120000})
+    r.check(P + "analysing again with the same result succeeds at once", len(again.get("keyframes", [])) == len(keys) and time.time() - started < 30,
+            f"{time.time() - started:.1f} s")
+    c.call("undo")
     c.call("undo")
     p = next(q for q in c.call("effect_params", {"clip_id": clip, "row": 0})["params"] if q["name"] == "results")
     r.check(P + "the analysis result is one undo step", len(p["keyframes"]) < len(keys), json.dumps(p["keyframes"])[:200])
