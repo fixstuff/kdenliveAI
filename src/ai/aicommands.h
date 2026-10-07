@@ -13,6 +13,7 @@ SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
 
 class AssetParameterModel;
 class EffectItemModel;
+class EffectStackModel;
 class KdenliveDoc;
 class MarkerListModel;
 class ProjectClip;
@@ -64,6 +65,8 @@ private:
 
     // The effect a command names by clip_id + row (the row in clip_effects).
     static std::shared_ptr<EffectItemModel> effectAt(const QJsonObject &command, int &clipId, QString &error);
+    // The effect stack a command names: clip_id, track_id or master: true.
+    static std::shared_ptr<EffectStackModel> effectStackFor(const QJsonObject &command, int &clipId, QString &label, QString &error);
     // The composition a command names by composition_id, as its parameter model.
     static std::shared_ptr<AssetParameterModel> compositionAt(const QJsonObject &command, int &compoId, QString &error);
     // Replace one parameter's keyframes from command's param + keyframes; shared by effects and compositions.

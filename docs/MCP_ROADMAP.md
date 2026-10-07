@@ -47,7 +47,7 @@ Status: `todo` · `doing` · `done <commit>`.
 | 7 | Bin: folders, delete, rename, clip properties, proxies | done (see Log) |
 | 8 | Project settings after creation; render options (range, custom params) | done (see Log) |
 | 9 | `otio_import` (OpenTimelineIO interchange, the external render path) | done (see Log) |
-| 10 | Audio mixer (track volume/pan), multicam, speech-to-text, object tracking and masks: each assessed, built if feasible headless | doing: mixer + ranges + multicam done; effects on track/master stacks next; tracking assessed; speech-to-text blocked |
+| 10 | Audio mixer (track volume/pan), multicam, speech-to-text, object tracking and masks: each assessed, built if feasible headless | doing: mixer, ranges, multicam, track/master effects done; tracking next; speech-to-text blocked |
 | 11 | Kdenlive's own startup prompts (crash splash, autosave recovery) answerable unattended | done (see Log) |
 | 12 | F5: unattended state scoped so a person's own File > Open is never auto-cancelled | done (see Log) |
 
@@ -211,11 +211,13 @@ read off the pixels.
   and installing either is a download.
 - Object tracking: MLT's `opencv.tracker` filter is installed. It needs
   Kdenlive's analysis job (a Filterjob parameter) to run. Not built yet.
-- Effects on a track's or the master's effect stack: next.
+- Effects on a track's or the master's effect stack: done. Every effect tool takes clip_id, track_id or master.
 
 ## Log
 
 Newest first. One line per landed step: what, commit, test result.
+
+- 2026-10-07 phase 10 (effects): every effect tool targets clip_id, track_id or master (effectStackFor). features P10fx 14/14 + P1/P2 still green (106/106 together), e2e 86/86, mutants 3/3.
 
 - 2026-10-07 phase 10 (part): track_volume / track_pan (mixer filters, undoable), range_remove (zone extract/lift), multicam_select. features P10 20/20 (rendered: -12 dB exact, pan L only, master -6 dB), e2e 86/86, mutants 4/4 (+1 unobservable, dropped, see notes).
 

@@ -1205,8 +1205,64 @@ def phase10(c, r, shots, out, media_dir):
     c.call("track_set", {"track_id": upper, "locked": True})
     expect_error(r, P + "a locked track in track_ids is refused", lambda: c.call("range_remove", {"in": 0, "out": 5, "track_ids": [upper]}), "locked")
 
+# ---------------------------------------------------------------------------
+# Phase 10 (effects): effects on a track's and the master's effect stack
+# ---------------------------------------------------------------------------
 
-PHASES = {"1": phase1, "2": phase2, "3": phase3, "3b": phase3b, "4": phase4, "5": phase5, "6": phase6, "7": phase7, "8": phase8, "9": phase9, "10": phase10, "12": phase12}
+def phase10fx(c, r, shots, out, media_dir):
+    P = "P10fx."
+    c.call("project_new", {"width": 640, "height": 360, "fps": 25, "discard_changes": True})
+    v = video_track(c)
+    white_clip(c, v, 0, 100)
+    res = c.call("effect_add", {"track_id": v, "effect_id": "brightness", "params": {"level": 0}})
+    r.check(P + "effect_add on a video track", res.get("track_id") == v and res.get("row") == 0, json.dumps(res))
+    listed = c.call("clip_effects", {"track_id": v})["effects"]
+    r.check(P + "clip_effects lists the track's stack", [e["effect_id"] for e in listed] == ["brightness"], json.dumps(listed))
+    d = shots.at(50)
+    r.check(P + "rendered: the track effect darkens the whole track", d < 30, f"luma {d:.0f}")
+    kf = c.call("effect_keyframes", {"track_id": v, "row": 0, "param": "level",
+                                     "keyframes": [{"frame": 0, "value": 0}, {"frame": 50, "value": 1}]})
+    r.check(P + "track effect keyframes read back", [k["frame"] for k in kf["keyframes"]] == [0, 50], json.dumps(kf["keyframes"]))
+    f0, f75 = shots.at(0), shots.at(75)
+    r.check(P + "rendered: the keyframes count from the timeline's start", f0 < 30 and f75 > 200, f"{f0:.0f} / {f75:.0f}")
+    c.call("effect_enable", {"track_id": v, "row": 0, "enabled": False})
+    r.check(P + "a disabled track effect lets the picture through", shots.at(0) > 200)
+    c.call("effect_enable", {"track_id": v, "row": 0, "enabled": True})
+    p = c.call("effect_params", {"track_id": v, "row": 0})
+    r.check(P + "effect_params on a track effect", p["effect_id"] == "brightness" and p.get("track_id") == v, json.dumps(p)[:200])
+    c.call("effect_remove", {"track_id": v, "row": 0})
+    r.check(P + "effect_remove on a track", c.call("clip_effects", {"track_id": v})["effects"] == [] and shots.at(0) > 200)
+    c.call("undo")
+    r.check(P + "undo brings it back", len(c.call("clip_effects", {"track_id": v})["effects"]) == 1)
+
+    a = next(t["id"] for t in c.call("timeline_list")["tracks"] if t["audio"])
+    expect_error(r, P + "an audio effect on a video track", lambda: c.call("effect_add", {"track_id": v, "effect_id": "volume"}), "audio effect")
+    expect_error(r, P + "a video effect on an audio track", lambda: c.call("effect_add", {"track_id": a, "effect_id": "brightness"}), "video effect")
+    expect_error(r, P + "no target", lambda: c.call("clip_effects", {}), "give clip_id")
+
+    # The master stack: an audio effect on the whole mix, proven on a render.
+    c.call("project_new", {"width": 640, "height": 360, "fps": 25, "discard_changes": True})
+    v = video_track(c)
+    c.call("bin_add", {"paths": [str(media_dir / "clip1.mp4")]})
+    clip1 = next(cl["id"] for cl in c.call("bin_list")["clips"] if cl.get("path", "").endswith("clip1.mp4"))
+    c.call("clip_insert", {"bin_id": clip1, "track_id": v, "position": 0})
+
+    def render(name):
+        path = out / name
+        job = c.call("render_start", {"output_path": str(path), "in": 0, "out": 30})["job"]
+        st = wait_render(c, job)
+        if not st.get("success"):
+            raise RuntimeError(f"render failed: {st}")
+        return path
+
+    l0 = channel_level(render("p10fx_base.mp4"), 0)
+    res = c.call("effect_add", {"master": True, "effect_id": "volume", "params": {"level": -12}})
+    r.check(P + "effect_add on the master", res.get("master") is True, json.dumps(res))
+    l1 = channel_level(render("p10fx_master.mp4"), 0)
+    r.check(P + "rendered: the master volume effect takes 12 dB off", abs((l0 - l1) - 12) < 2.5, f"{l0:.1f} -> {l1:.1f} dB")
+
+
+PHASES = {"1": phase1, "2": phase2, "3": phase3, "3b": phase3b, "4": phase4, "5": phase5, "6": phase6, "7": phase7, "8": phase8, "9": phase9, "10": phase10, "10fx": phase10fx, "12": phase12}
 
 
 def main():

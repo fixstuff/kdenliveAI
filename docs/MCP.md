@@ -110,7 +110,7 @@ JSON Schema. The set, in workflow order:
 | `clip_insert`, `clip_move`, `clip_cut`, `clip_resize`, `clip_delete` | place and edit clips on the timeline. `clip_insert` of a clip with picture and sound on a video track brings the sound onto that track's mirror audio track, grouped, and returns `audio_clip_id` / `audio_track_id`; when the mirror is missing (a video track added later) or occupied, the picture lands alone and `audio_not_placed` says why. Each fails cleanly (no half-apply) if the edit would overlap another clip. `clip_delete` is all or nothing, as one undo step |
 | `clip_speed` | a clip's playback speed in percent, as the Clip Speed dialog sets it: the length changes with it, the audio half follows, a negative speed plays backwards. Refused with the reason for a colour/image/title clip, when the longer clip would not fit before what follows, or below one frame. `timeline_list` reports each clip's `speed` |
 | `clip_time_remap` | keyframed speed, as the Time Remap panel does: keyframes say which source frame plays at which output frame (faster, slower, frozen, backwards between them); the clip and its audio half take the new length; one undo step; `enabled: false` turns it off. A clip with a `clip_speed` other than 100 is refused. `timeline_list` marks it `time_remap` |
-| `effect_list`, `effect_add`, `clip_effects`, `effect_remove` | effects on a timeline clip. `effect_add` acts on the one clip named, never on the rest of its group; its `params` land on the row it just added, and an unknown parameter name changes nothing |
+| `effect_list`, `effect_add`, `clip_effects`, `effect_remove` | effects on a timeline clip, a track or the master (see Effect parameters and keyframes). `effect_add` acts on the one clip named, never on the rest of its group; its `params` land on the row it just added, and an unknown parameter name changes nothing |
 | `effect_params`, `effect_set`, `effect_keyframes`, `effect_enable`, `effect_move` | read and change an effect after it is added: every parameter with its type, value, range, list choices and keyframes; change values as one undo step; animate a parameter with keyframes (numbers, Transform's rect for pan/zoom, points, colors; Kdenlive's interpolation types); bypass it and turn it back on; reorder the stack. See Effect parameters and keyframes below |
 | `audio_fade`, `clip_volume` | the two edits that matter most for narration/music: Kdenlive's own `fadein`/`fadeout` effects, and the built-in `volume` effect in dB (−100 to 50). Both need a clip that carries audio; for the video half of an A/V clip the error names its audio clip |
 | `composition_add`, `composition_list` | transitions/compositions (dissolve, wipe, ...). The direction is chosen as the timeline UI chooses it — when the `b_track` clip ends first the transition runs top to bottom and the reply says `reversed: true`; `reverse` forces it. `b_track` is where it is planted; `a_track` (optional, a track id below `b_track`) is the background it composites against — omitted, Kdenlive picks its own automatic choice |
@@ -200,7 +200,12 @@ asked, changes nothing, and takes the answer as an argument:
 
 ### Effect parameters and keyframes
 
-An effect is named by `clip_id` and `row`, its row in `clip_effects`.
+An effect is named by its stack and `row` (its row in `clip_effects`). The
+stack is a timeline clip's (`clip_id`), a track's (`track_id`: video effects
+on a video track, audio effects on an audio track, applying to everything
+on it) or the whole timeline's (`master: true`). Every effect tool takes
+any of the three; a track's or the master's keyframes count from the
+timeline's frame 0.
 
 - **Values are MLT values**, the ones `effect_add`'s `params` already take.
   The Kdenlive UI shows some numbers scaled: Intensity reads 100 % where MLT

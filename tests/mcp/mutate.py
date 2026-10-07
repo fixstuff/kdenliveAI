@@ -155,6 +155,12 @@ MUTANTS["10"] = [
     ("extract-acts-as-lift", AI, "QPoint(in, out), !ripple, -1, {}, undo, redo)", "QPoint(in, out), true, -1, {}, undo, redo)"),
 ]
 
+MUTANTS["10fx"] = [
+    ("track-stack-not-used", AI, "        stack = timeline->getTrackEffectStackModel(trackId);", "        stack = nullptr;"),
+    ("master-stack-not-used", AI, "        stack = timeline->getMasterEffectStackModel();", "        stack = nullptr;"),
+    ("track-kind-unchecked", AI, "        if (audioEffect != audioTrack) {", "        if (false) {"),
+]
+
 MUTANTS["12"] = [
     ("no-input-blocker", AI, "    const UserInputBlocker blockInput;\n", ""),
 ]

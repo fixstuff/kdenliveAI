@@ -331,6 +331,9 @@ bool hasParameter(const std::shared_ptr<AssetParameterModel> &model, const QStri
 // params are checked against the new row before anything is pushed; an
 // unknown name takes the effect back out and fails. On success the add is
 // one undo entry; the caller then sets each parameter (one entry each).
+std::shared_ptr<EffectItemModel> appendStackEffect(const std::shared_ptr<EffectStackModel> &stack, const QString &label, const QString &effectId,
+                                                   const QStringList &paramNames, QString &error);
+
 std::shared_ptr<EffectItemModel> appendClipEffect(const std::shared_ptr<TimelineItemModel> &timeline, int clipId, const QString &effectId,
                                                   const QStringList &paramNames, QString &error)
 {
@@ -352,6 +355,14 @@ std::shared_ptr<EffectItemModel> appendClipEffect(const std::shared_ptr<Timeline
         }
         return nullptr;
     }
+    return appendStackEffect(stack, QStringLiteral("clip %1").arg(clipId), effectId, paramNames, error);
+}
+
+// The add itself, on any effect stack (a clip's, a track's, the master's):
+// one undo entry, the exact new row back, unknown param names refused.
+std::shared_ptr<EffectItemModel> appendStackEffect(const std::shared_ptr<EffectStackModel> &stack, const QString &label, const QString &effectId,
+                                                   const QStringList &paramNames, QString &error)
+{
     QSet<int> before;
     for (int row = 0; row < stack->rowCount(); ++row) {
         if (auto item = stack->getEffectStackRow(row)) {
@@ -361,9 +372,7 @@ std::shared_ptr<EffectItemModel> appendClipEffect(const std::shared_ptr<Timeline
     Fun undo = []() { return true; };
     Fun redo = []() { return true; };
     if (!stack->appendEffectWithUndo(effectId, undo, redo).first) {
-        error = QStringLiteral("clip %1 refused %2 (a unique effect already on it, a master-only effect, or the wrong kind of clip)")
-                    .arg(clipId)
-                    .arg(effectId);
+        error = QStringLiteral("%1 refused %2 (a unique effect already on it, a master-only effect, or the wrong kind of item)").arg(label, effectId);
         return nullptr;
     }
     std::shared_ptr<EffectItemModel> added;
@@ -3647,6 +3656,8 @@ bool AiCommands::cmdMulticamSelect(const QJsonObject &command, QJsonObject &resu
 // effects
 // ===========================================================================
 
+static void stampEffectTarget(const QJsonObject &command, QJsonObject &result);
+
 bool AiCommands::cmdEffectList(const QJsonObject &command, QJsonObject &result, QString &error)
 {
     Q_UNUSED(error)
@@ -3671,9 +3682,10 @@ bool AiCommands::cmdEffectAdd(const QJsonObject &command, QJsonObject &result, Q
     if (!timeline) {
         return false;
     }
-    const int clipId = command.value(QStringLiteral("clip_id")).toInt(-1);
-    if (clipId < 0 || !timeline->isClip(clipId)) {
-        error = QStringLiteral("unknown clip_id");
+    int clipId = -1;
+    QString label;
+    std::shared_ptr<EffectStackModel> stack = effectStackFor(command, clipId, label, error);
+    if (!stack) {
         return false;
     }
     const QString effectId = command.value(QStringLiteral("effect_id")).toString();
@@ -3681,16 +3693,29 @@ bool AiCommands::cmdEffectAdd(const QJsonObject &command, QJsonObject &result, Q
         error = QStringLiteral("unknown effect_id: ") + effectId;
         return false;
     }
+    if (command.contains(QStringLiteral("track_id"))) {
+        // A track's stack takes only its own kind of effect.
+        const bool audioTrack = timeline->isAudioTrack(command.value(QStringLiteral("track_id")).toInt());
+        const bool audioEffect = EffectsRepository::get()->isAudioEffect(effectId);
+        if (audioEffect != audioTrack) {
+            error = QStringLiteral("%1 is %2 effect and %3 is %4 track")
+                        .arg(effectId, audioEffect ? QStringLiteral("an audio") : QStringLiteral("a video"), label,
+                             audioTrack ? QStringLiteral("an audio") : QStringLiteral("a video"));
+            return false;
+        }
+    }
     const QJsonObject params = command.value(QStringLiteral("params")).toObject();
-    std::shared_ptr<EffectItemModel> effect = appendClipEffect(timeline, clipId, effectId, params.keys(), error);
+    std::shared_ptr<EffectItemModel> effect = clipId >= 0 ? appendClipEffect(timeline, clipId, effectId, params.keys(), error)
+                                                          : appendStackEffect(stack, label, effectId, params.keys(), error);
     if (!effect) {
         return false;
     }
     for (auto it = params.constBegin(); it != params.constEnd(); ++it) {
         setParameterUndoable(effect, it.key(), it.value().toVariant().toString());
     }
-    result[QStringLiteral("clip_id")] = clipId;
+    stampEffectTarget(command, result);
     result[QStringLiteral("effect_id")] = effectId;
+    result[QStringLiteral("row")] = effect->row();
     return true;
 }
 
@@ -3700,12 +3725,12 @@ bool AiCommands::cmdClipEffects(const QJsonObject &command, QJsonObject &result,
     if (!timeline) {
         return false;
     }
-    const int clipId = command.value(QStringLiteral("clip_id")).toInt(-1);
-    if (clipId < 0 || !timeline->isClip(clipId)) {
-        error = QStringLiteral("unknown clip_id");
+    int clipId = -1;
+    QString label;
+    std::shared_ptr<EffectStackModel> stack = effectStackFor(command, clipId, label, error);
+    if (!stack) {
         return false;
     }
-    std::shared_ptr<EffectStackModel> stack = timeline->getClipEffectStackModel(clipId);
     QJsonArray effects;
     if (stack) {
         for (int row = 0; row < stack->rowCount(); ++row) {
@@ -3733,14 +3758,14 @@ bool AiCommands::cmdEffectRemove(const QJsonObject &command, QJsonObject &result
     if (!timeline) {
         return false;
     }
-    const int clipId = command.value(QStringLiteral("clip_id")).toInt(-1);
-    if (clipId < 0 || !timeline->isClip(clipId)) {
-        error = QStringLiteral("unknown clip_id");
+    int clipId = -1;
+    QString label;
+    std::shared_ptr<EffectStackModel> stack = effectStackFor(command, clipId, label, error);
+    if (!stack) {
         return false;
     }
     const int row = command.value(QStringLiteral("row")).toInt(-1);
-    std::shared_ptr<EffectStackModel> stack = timeline->getClipEffectStackModel(clipId);
-    if (!stack || row < 0 || row >= stack->rowCount()) {
+    if (row < 0 || row >= stack->rowCount()) {
         error = QStringLiteral("unknown effect row");
         return false;
     }
@@ -3751,20 +3776,67 @@ bool AiCommands::cmdEffectRemove(const QJsonObject &command, QJsonObject &result
         return false;
     }
     stack->removeEffect(effect);
-    result[QStringLiteral("clip_id")] = clipId;
-    result[QStringLiteral("row")] = row;
+    stampEffectTarget(command, result);
     return true;
 }
 
-std::shared_ptr<EffectItemModel> AiCommands::effectAt(const QJsonObject &command, int &clipId, QString &error)
+// The effect stack a command names: a timeline clip's (clip_id), a track's
+// (track_id) or the master's (master: true). clipId is -1 unless it is a clip.
+std::shared_ptr<EffectStackModel> AiCommands::effectStackFor(const QJsonObject &command, int &clipId, QString &label, QString &error)
 {
     std::shared_ptr<TimelineItemModel> timeline = currentTimeline(error);
     if (!timeline) {
         return nullptr;
     }
-    clipId = command.value(QStringLiteral("clip_id")).toInt(-1);
-    if (clipId < 0 || !timeline->isClip(clipId)) {
-        error = QStringLiteral("unknown clip_id");
+    clipId = -1;
+    std::shared_ptr<EffectStackModel> stack;
+    if (command.contains(QStringLiteral("clip_id"))) {
+        clipId = command.value(QStringLiteral("clip_id")).toInt(-1);
+        if (clipId < 0 || !timeline->isClip(clipId)) {
+            error = QStringLiteral("unknown clip_id");
+            return nullptr;
+        }
+        label = QStringLiteral("clip %1").arg(clipId);
+        stack = timeline->getClipEffectStackModel(clipId);
+    } else if (command.contains(QStringLiteral("track_id"))) {
+        const int trackId = command.value(QStringLiteral("track_id")).toInt(-1);
+        if (!timeline->isTrack(trackId)) {
+            error = QStringLiteral("unknown track_id");
+            return nullptr;
+        }
+        label = QStringLiteral("track %1").arg(trackId);
+        stack = timeline->getTrackEffectStackModel(trackId);
+    } else if (command.value(QStringLiteral("master")).toBool(false)) {
+        label = QStringLiteral("the master");
+        stack = timeline->getMasterEffectStackModel();
+    } else {
+        error = QStringLiteral("give clip_id, track_id, or master: true");
+        return nullptr;
+    }
+    if (!stack) {
+        error = QStringLiteral("%1 has no effect stack").arg(label);
+    }
+    return stack;
+}
+
+// Copies the target (clip_id / track_id / master, and row) of command into result.
+static void stampEffectTarget(const QJsonObject &command, QJsonObject &result)
+{
+    for (const QString &key : {QStringLiteral("clip_id"), QStringLiteral("track_id"), QStringLiteral("master")}) {
+        if (command.contains(key)) {
+            result[key] = command.value(key);
+        }
+    }
+    if (command.contains(QStringLiteral("row"))) {
+        result[QStringLiteral("row")] = command.value(QStringLiteral("row")).toInt();
+    }
+}
+
+std::shared_ptr<EffectItemModel> AiCommands::effectAt(const QJsonObject &command, int &clipId, QString &error)
+{
+    QString label;
+    std::shared_ptr<EffectStackModel> stack = effectStackFor(command, clipId, label, error);
+    if (!stack) {
         return nullptr;
     }
     if (!command.value(QStringLiteral("row")).isDouble()) {
@@ -3772,14 +3844,13 @@ std::shared_ptr<EffectItemModel> AiCommands::effectAt(const QJsonObject &command
         return nullptr;
     }
     const int row = command.value(QStringLiteral("row")).toInt(-1);
-    std::shared_ptr<EffectStackModel> stack = timeline->getClipEffectStackModel(clipId);
-    if (!stack || row < 0 || row >= stack->rowCount()) {
-        error = QStringLiteral("clip %1 has no effect row %2").arg(clipId).arg(row);
+    if (row < 0 || row >= stack->rowCount()) {
+        error = QStringLiteral("%1 has no effect row %2").arg(label).arg(row);
         return nullptr;
     }
     std::shared_ptr<EffectItemModel> effect = std::dynamic_pointer_cast<EffectItemModel>(stack->getEffectStackRow(row));
     if (!effect) {
-        error = QStringLiteral("clip %1 row %2 is an effect group, not an effect").arg(clipId).arg(row);
+        error = QStringLiteral("%1 row %2 is an effect group, not an effect").arg(label).arg(row);
         return nullptr;
     }
     return effect;
@@ -3796,8 +3867,7 @@ bool AiCommands::cmdEffectParams(const QJsonObject &command, QJsonObject &result
     for (int row = 0; row < effect->rowCount(); ++row) {
         params << describeParam(effect, effect->index(row, 0));
     }
-    result[QStringLiteral("clip_id")] = clipId;
-    result[QStringLiteral("row")] = command.value(QStringLiteral("row")).toInt();
+    stampEffectTarget(command, result);
     result[QStringLiteral("effect_id")] = effect->getAssetId();
     result[QStringLiteral("name")] = EffectsRepository::get()->getName(effect->getAssetId());
     result[QStringLiteral("enabled")] = effect->isAssetEnabled();
@@ -3816,8 +3886,7 @@ bool AiCommands::cmdEffectSet(const QJsonObject &command, QJsonObject &result, Q
     if (!setParamsUndoable(effect, command.value(QStringLiteral("params")).toObject(), changed, error)) {
         return false;
     }
-    result[QStringLiteral("clip_id")] = clipId;
-    result[QStringLiteral("row")] = command.value(QStringLiteral("row")).toInt();
+    stampEffectTarget(command, result);
     result[QStringLiteral("changed")] = changed;
     return true;
 }
@@ -3832,8 +3901,7 @@ bool AiCommands::cmdEffectKeyframes(const QJsonObject &command, QJsonObject &res
     if (!applyKeyframes(effect, command, result, error)) {
         return false;
     }
-    result[QStringLiteral("clip_id")] = clipId;
-    result[QStringLiteral("row")] = command.value(QStringLiteral("row")).toInt();
+    stampEffectTarget(command, result);
     return true;
 }
 
@@ -3916,8 +3984,7 @@ bool AiCommands::cmdEffectEnable(const QJsonObject &command, QJsonObject &result
         effect->markEnabled(enabled, undo, redo);
         pCore->pushUndo(undo, redo, enabled ? QStringLiteral("Enable effect") : QStringLiteral("Disable effect"));
     }
-    result[QStringLiteral("clip_id")] = clipId;
-    result[QStringLiteral("row")] = command.value(QStringLiteral("row")).toInt();
+    stampEffectTarget(command, result);
     result[QStringLiteral("enabled")] = effect->isAssetEnabled();
     result[QStringLiteral("changed")] = changed;
     return true;
@@ -3932,8 +3999,8 @@ bool AiCommands::cmdEffectMove(const QJsonObject &command, QJsonObject &result, 
     if (!effect) {
         return false;
     }
-    std::shared_ptr<TimelineItemModel> timeline = currentTimeline(error);
-    std::shared_ptr<EffectStackModel> stack = timeline->getClipEffectStackModel(clipId);
+    QString label;
+    std::shared_ptr<EffectStackModel> stack = effectStackFor(command, clipId, label, error);
     const int row = command.value(QStringLiteral("row")).toInt();
     if (!command.value(QStringLiteral("to_row")).isDouble()) {
         error = QStringLiteral("to_row is required");
@@ -3962,7 +4029,7 @@ bool AiCommands::cmdEffectMove(const QJsonObject &command, QJsonObject &result, 
             order << item->getAssetId();
         }
     }
-    result[QStringLiteral("clip_id")] = clipId;
+    stampEffectTarget(command, result);
     result[QStringLiteral("order")] = order;
     return true;
 }
