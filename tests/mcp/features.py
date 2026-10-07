@@ -18,11 +18,12 @@ import base64
 import json
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 sys.dont_write_bytecode = True  # no __pycache__ in the source tree
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from e2e import Client, Report, ToolError, expect_error  # noqa: E402
+from e2e import Client, Report, ToolError, band_level, expect_error  # noqa: E402
 
 FFMPEG = "ffmpeg"
 
@@ -441,8 +442,91 @@ def phase3(c, r, shots, out, media_dir):
     rev = next((cl for cl in clips if cl["position"] == 0), {})
     r.check(P + "reversed speed survives save and reopen", rev.get("speed") == -100 and rev.get("duration") == 125, json.dumps(rev))
 
+# ---------------------------------------------------------------------------
+# Phase 4: tracks
+# ---------------------------------------------------------------------------
 
-PHASES = {"1": phase1, "2": phase2, "3": phase3}
+def track(c, track_id):
+    return next((t for t in c.call("timeline_list")["tracks"] if t["id"] == track_id), None)
+
+
+def render_level(c, out, name, freq):
+    """Render the project and return the level (dB) of freq over its first second."""
+    path = out / name
+    job = c.call("render_start", {"output_path": str(path), "preset": "MP4-H264/AAC"})["job"]
+    deadline = time.time() + 180
+    status = {}
+    while time.time() < deadline:
+        status = c.call("render_status", {"job": job})
+        if status.get("done"):
+            break
+        time.sleep(1)
+    if not (status.get("done") and status.get("success")):
+        raise RuntimeError(f"render failed: {status}")
+    return band_level(FFMPEG, str(path), 0.2, freq, 0.6)
+
+
+def phase4(c, r, shots, out, media_dir):
+    P = "P4."
+    c.call("project_new", {"width": 640, "height": 360, "fps": 25, "discard_changes": True})
+    tracks = c.call("timeline_list")["tracks"]
+    v = next(t for t in tracks if not t["audio"])
+    a = next(t for t in tracks if t["audio"])
+    r.check(P + "timeline_list reports hidden (video) and muted (audio)",
+            v.get("hidden") is False and a.get("muted") is False and "muted" not in v and "hidden" not in a, json.dumps([v, a])[:300])
+
+    # Picture and tone: clip1.mp4 lands on V with its sound on A.
+    c.call("bin_add", {"paths": [str(media_dir / "clip1.mp4")]})
+    clip1 = next(cl["id"] for cl in c.call("bin_list")["clips"] if cl.get("path", "").endswith("clip1.mp4"))
+    ins = c.call("clip_insert", {"bin_id": clip1, "track_id": v["id"], "position": 0})
+    # A new project has two audio tracks; mute the one the sound landed on.
+    a = track(c, ins["audio_track_id"])
+    lit = shots.at(10)
+    r.check(P + "the clip shows", lit > 60, f"luma {lit:.0f}")
+
+    res = c.call("track_set", {"track_id": v["id"], "hidden": True})
+    r.check(P + "track_set hidden", res.get("hidden") is True and track(c, v["id"])["hidden"] is True, json.dumps(res))
+    dark = shots.at(10)
+    r.check(P + "rendered: a hidden track shows nothing", dark < 25, f"luma {dark:.0f}")
+    c.call("undo")
+    r.check(P + "hiding is one undo step", track(c, v["id"])["hidden"] is False and shots.at(10) > 60)
+
+    loud = render_level(c, out, "p4_loud.mp4", 440)
+    c.call("track_set", {"track_id": a["id"], "muted": True})
+    r.check(P + "track_set muted", track(c, a["id"])["muted"] is True)
+    quiet = render_level(c, out, "p4_muted.mp4", 440)
+    r.check(P + "rendered: the muted track is silent", loud > -40 and quiet < loud - 40, f"{loud:.1f} dB -> {quiet:.1f} dB")
+    c.call("track_set", {"track_id": a["id"], "muted": False})
+    r.check(P + "unmute", track(c, a["id"])["muted"] is False)
+
+    res = c.call("track_set", {"track_id": v["id"], "name": "Pictures", "locked": True})
+    t = track(c, v["id"])
+    r.check(P + "name and lock together", t["label"] == "Pictures" and t["locked"] is True, json.dumps(t))
+    c.call("undo")
+    t = track(c, v["id"])
+    r.check(P + "name and lock are one undo step", t["label"] != "Pictures" and t["locked"] is False, json.dumps(t))
+
+    expect_error(r, P + "muted on a video track is refused", lambda: c.call("track_set", {"track_id": v["id"], "muted": True}), "use hidden")
+    expect_error(r, P + "hidden on an audio track is refused", lambda: c.call("track_set", {"track_id": a["id"], "hidden": True}), "use muted")
+    expect_error(r, P + "track_set with nothing to change", lambda: c.call("track_set", {"track_id": v["id"]}), "give name")
+    expect_error(r, P + "track_set needs booleans", lambda: c.call("track_set", {"track_id": v["id"], "locked": "yes"}), "true or false")
+    expect_error(r, P + "unknown track", lambda: c.call("track_set", {"track_id": 9999, "locked": True}), "unknown track_id")
+
+    extra = c.call("track_add", {"kind": "video", "name": "Extra"})["track_id"]
+    white_clip(c, extra, 0, 50)
+    before = len(c.call("timeline_list")["tracks"])
+    c.call("track_set", {"track_id": extra, "locked": True})
+    expect_error(r, P + "a locked track is not deleted", lambda: c.call("track_delete", {"track_id": extra}), "locked")
+    c.call("track_set", {"track_id": extra, "locked": False})
+    res = c.call("track_delete", {"track_id": extra})
+    r.check(P + "track_delete removes the track and its clip",
+            track(c, extra) is None and len(c.call("timeline_list")["tracks"]) == before - 1 and res["clips_removed"] == 1, json.dumps(res))
+    c.call("undo")
+    t = track(c, extra)
+    r.check(P + "track_delete undoes, clip and all", t is not None and len(t["clips"]) == 1, json.dumps(t)[:200])
+
+
+PHASES = {"1": phase1, "2": phase2, "3": phase3, "4": phase4}
 
 
 def main():

@@ -1028,6 +1028,8 @@ bool AiCommands::execute(const QJsonObject &command, QJsonObject &result, QStrin
         {QStringLiteral("bin_add_title"), &AiCommands::cmdBinAddTitle},
         {QStringLiteral("timeline_list"), &AiCommands::cmdTimelineList},
         {QStringLiteral("track_add"), &AiCommands::cmdTrackAdd},
+        {QStringLiteral("track_set"), &AiCommands::cmdTrackSet},
+        {QStringLiteral("track_delete"), &AiCommands::cmdTrackDelete},
         {QStringLiteral("clip_insert"), &AiCommands::cmdClipInsert},
         {QStringLiteral("clip_move"), &AiCommands::cmdClipMove},
         {QStringLiteral("clip_cut"), &AiCommands::cmdClipCut},
@@ -1596,6 +1598,35 @@ bool AiCommands::cmdBinAddTitle(const QJsonObject &command, QJsonObject &result,
 // timeline / tracks
 // ===========================================================================
 
+// A track's "hide" property is MLT's: bit 1 hides the picture, bit 2 the
+// sound. Kdenlive's own buttons (TimelineController::hideTrack) write "1"
+// for a playing audio track and "3" for a muted one, "2" for a visible video
+// track and "3" for a hidden one; the same values are written here.
+static bool trackMuted(const std::shared_ptr<TimelineItemModel> &timeline, int trackId)
+{
+    return (timeline->getTrackProperty(trackId, QStringLiteral("hide")).toInt() & 2) != 0;
+}
+
+static bool trackHidden(const std::shared_ptr<TimelineItemModel> &timeline, int trackId)
+{
+    return (timeline->getTrackProperty(trackId, QStringLiteral("hide")).toInt() & 1) != 0;
+}
+
+static void describeTrack(const std::shared_ptr<TimelineItemModel> &timeline, int trackId, QJsonObject &entry)
+{
+    entry[QStringLiteral("id")] = trackId;
+    entry[QStringLiteral("name")] = timeline->getTrackTagById(trackId);
+    entry[QStringLiteral("label")] = timeline->getTrackProperty(trackId, QStringLiteral("kdenlive:track_name")).toString();
+    const bool isAudio = timeline->isAudioTrack(trackId);
+    entry[QStringLiteral("audio")] = isAudio;
+    entry[QStringLiteral("locked")] = timeline->trackIsLocked(trackId);
+    if (isAudio) {
+        entry[QStringLiteral("muted")] = trackMuted(timeline, trackId);
+    } else {
+        entry[QStringLiteral("hidden")] = trackHidden(timeline, trackId);
+    }
+}
+
 bool AiCommands::cmdTimelineList(const QJsonObject &, QJsonObject &result, QString &error)
 {
     std::shared_ptr<TimelineItemModel> timeline = currentTimeline(error);
@@ -1612,19 +1643,12 @@ bool AiCommands::cmdTimelineList(const QJsonObject &, QJsonObject &result, QStri
     QJsonArray tracks;
     QJsonArray compositions;
     for (int trackId : trackIds) {
-        // TrackModel itself (isLocked/isMute) is only reachable through
-        // TimelineModel's friend list; trackIsLocked() is the public wrapper
-        // for locked. There is no equivalent public wrapper for mute, so
-        // "muted" is not reported here (see the report for this gap).
-        QJsonObject trackEntry;
-        trackEntry[QStringLiteral("id")] = trackId;
-        trackEntry[QStringLiteral("name")] = timeline->getTrackTagById(trackId);
         // "name" is the positional tag (V1, A2, ...); the name given at
-        // track_add or typed in the track header is the label.
-        trackEntry[QStringLiteral("label")] = timeline->getTrackProperty(trackId, QStringLiteral("kdenlive:track_name")).toString();
+        // track_add or typed in the track header is the label. Mute and hide
+        // come from the track's MLT "hide" property (see trackMuted).
+        QJsonObject trackEntry;
+        describeTrack(timeline, trackId, trackEntry);
         const bool isAudio = timeline->isAudioTrack(trackId);
-        trackEntry[QStringLiteral("audio")] = isAudio;
-        trackEntry[QStringLiteral("locked")] = timeline->trackIsLocked(trackId);
 
         QJsonArray clips;
         const std::unordered_set<int> items = timeline->getItemsInRange(trackId, 0, -1, true);
@@ -1709,6 +1733,128 @@ bool AiCommands::cmdTrackAdd(const QJsonObject &command, QJsonObject &result, QS
 // ===========================================================================
 // clips
 // ===========================================================================
+
+bool AiCommands::cmdTrackSet(const QJsonObject &command, QJsonObject &result, QString &error)
+{
+    std::shared_ptr<TimelineItemModel> timeline = currentTimeline(error);
+    if (!timeline) {
+        return false;
+    }
+    const int trackId = command.value(QStringLiteral("track_id")).toInt(-1);
+    if (!timeline->isTrack(trackId)) {
+        error = QStringLiteral("unknown track_id (timeline_list lists them)");
+        return false;
+    }
+    const bool isAudio = timeline->isAudioTrack(trackId);
+    for (const QString &field : {QStringLiteral("locked"), QStringLiteral("muted"), QStringLiteral("hidden")}) {
+        if (command.contains(field) && !command.value(field).isBool()) {
+            error = QStringLiteral("%1 takes true or false").arg(field);
+            return false;
+        }
+    }
+    if (command.contains(QStringLiteral("muted")) && !isAudio) {
+        error = QStringLiteral("track %1 is a video track: use hidden (muted is for audio tracks)").arg(trackId);
+        return false;
+    }
+    if (command.contains(QStringLiteral("hidden")) && isAudio) {
+        error = QStringLiteral("track %1 is an audio track: use muted (hidden is for video tracks)").arg(trackId);
+        return false;
+    }
+    if (command.contains(QStringLiteral("name")) && !command.value(QStringLiteral("name")).isString()) {
+        error = QStringLiteral("name takes a string");
+        return false;
+    }
+    if (!command.contains(QStringLiteral("name")) && !command.contains(QStringLiteral("locked")) && !command.contains(QStringLiteral("muted")) &&
+        !command.contains(QStringLiteral("hidden"))) {
+        error = QStringLiteral("give name, locked, and muted (audio) or hidden (video)");
+        return false;
+    }
+
+    // One undo step for everything asked, built from the same calls the track
+    // header's own buttons make.
+    Fun undo = []() { return true; };
+    Fun redo = []() { return true; };
+    if (command.contains(QStringLiteral("name"))) {
+        const QString name = command.value(QStringLiteral("name")).toString();
+        const QString old = timeline->getTrackProperty(trackId, QStringLiteral("kdenlive:track_name")).toString();
+        if (name != old) {
+            Fun op = [timeline, trackId, name]() {
+                timeline->setTrackProperty(trackId, QStringLiteral("kdenlive:track_name"), name);
+                return true;
+            };
+            Fun rev = [timeline, trackId, old]() {
+                timeline->setTrackProperty(trackId, QStringLiteral("kdenlive:track_name"), old);
+                return true;
+            };
+            op();
+            UPDATE_UNDO_REDO_NOLOCK(op, rev, undo, redo);
+        }
+    }
+    const QString field = isAudio ? QStringLiteral("muted") : QStringLiteral("hidden");
+    // setTrackProperty("hide") itself invalidates the track and refreshes the
+    // monitor. The UI also calls TimelineModel::updateDuration, which is
+    // protected; the project length catches up at the next edit.
+    if (command.contains(field)) {
+        const bool off = command.value(field).toBool();
+        const QString state = off ? QStringLiteral("3") : (isAudio ? QStringLiteral("1") : QStringLiteral("2"));
+        const QString old = timeline->getTrackProperty(trackId, QStringLiteral("hide")).toString();
+        if (state != old) {
+            Fun op = [timeline, trackId, state]() {
+                timeline->setTrackProperty(trackId, QStringLiteral("hide"), state);
+                return true;
+            };
+            Fun rev = [timeline, trackId, old]() {
+                timeline->setTrackProperty(trackId, QStringLiteral("hide"), old);
+                return true;
+            };
+            op();
+            UPDATE_UNDO_REDO_NOLOCK(op, rev, undo, redo);
+        }
+    }
+    if (command.contains(QStringLiteral("locked"))) {
+        const bool lock = command.value(QStringLiteral("locked")).toBool();
+        if (lock != timeline->trackIsLocked(trackId)) {
+            Fun op = [timeline, trackId, lock]() {
+                timeline->lockTrack(trackId, lock);
+                return true;
+            };
+            Fun rev = [timeline, trackId, lock]() {
+                timeline->lockTrack(trackId, !lock);
+                return true;
+            };
+            op();
+            UPDATE_UNDO_REDO_NOLOCK(op, rev, undo, redo);
+        }
+    }
+    pCore->pushUndo(undo, redo, QStringLiteral("Change track"));
+    describeTrack(timeline, trackId, result);
+    return true;
+}
+
+bool AiCommands::cmdTrackDelete(const QJsonObject &command, QJsonObject &result, QString &error)
+{
+    std::shared_ptr<TimelineItemModel> timeline = currentTimeline(error);
+    if (!timeline) {
+        return false;
+    }
+    const int trackId = command.value(QStringLiteral("track_id")).toInt(-1);
+    if (!timeline->isTrack(trackId)) {
+        error = QStringLiteral("unknown track_id (timeline_list lists them)");
+        return false;
+    }
+    if (timeline->trackIsLocked(trackId)) {
+        error = QStringLiteral("track %1 is locked; unlock it first (track_set locked: false)").arg(trackId);
+        return false;
+    }
+    const int clips = timeline->getTrackClipsCount(trackId);
+    if (!timeline->requestTrackDeletion(trackId)) {
+        error = QStringLiteral("Kdenlive refused to delete track %1; nothing changed").arg(trackId);
+        return false;
+    }
+    result[QStringLiteral("deleted")] = trackId;
+    result[QStringLiteral("clips_removed")] = clips;
+    return true;
+}
 
 bool AiCommands::cmdClipInsert(const QJsonObject &command, QJsonObject &result, QString &error)
 {
@@ -3747,6 +3893,19 @@ QJsonArray AiCommands::toolSpecs()
                       {{"kind", "string", "\"audio\" or \"video\"", true},
                        {"name", "string", "track name"},
                        {"position", "integer", "track order position; end of the stack if omitted"}});
+
+    tools << toolSpec("track_set",
+                      "Rename, lock/unlock, and mute (audio track) or hide (video track) a track, as the track "
+                      "header's buttons do. Everything given is one undo step. timeline_list reports locked, and "
+                      "muted or hidden.",
+                      {{"track_id", "integer", "id from timeline_list", true},
+                       {"name", "string", "the track's name (its label in timeline_list)"},
+                       {"locked", "boolean", "lock or unlock"},
+                       {"muted", "boolean", "audio tracks only"},
+                       {"hidden", "boolean", "video tracks only"}});
+
+    tools << toolSpec("track_delete", "Delete a track and everything on it. One undo step. A locked track is refused.",
+                      {{"track_id", "integer", "id from timeline_list", true}});
 
     tools << toolSpec("clip_insert",
                       "Insert a bin clip onto a track at a position. Fails if it would overlap another clip. "

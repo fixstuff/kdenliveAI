@@ -71,6 +71,22 @@ MUTANTS = {
          "    if (!timeline->requestClipTimeWarp(clipId, speed / 100.0, pitch, true)) {"),
         ("speed-not-listed", AI, "                clipEntry[QStringLiteral(\"speed\")] = 100.0 * timeline->getClipSpeed(itemId);\n", ""),
     ],
+    "4": [
+        ("mute-reads-video-bit", AI,
+         "    return (timeline->getTrackProperty(trackId, QStringLiteral(\"hide\")).toInt() & 2) != 0;",
+         "    return (timeline->getTrackProperty(trackId, QStringLiteral(\"hide\")).toInt() & 1) != 0;"),
+        ("mute-writes-nothing", AI,
+         "        const QString state = off ? QStringLiteral(\"3\") : (isAudio ? QStringLiteral(\"1\") : QStringLiteral(\"2\"));",
+         "        const QString state = isAudio ? QStringLiteral(\"1\") : QStringLiteral(\"2\");"),
+        ("track-name-not-undoable", AI,
+         "            Fun rev = [timeline, trackId, old]() {\n                timeline->setTrackProperty(trackId, QStringLiteral(\"kdenlive:track_name\"), old);",
+         "            Fun rev = [timeline, trackId, old]() {\n                (void)old;"),
+        ("track-delete-locked-allowed", AI,
+         "    if (timeline->trackIsLocked(trackId)) {\n        error = QStringLiteral(\"track %1 is locked; unlock it first",
+         "    if (false) {\n        error = QStringLiteral(\"track %1 is locked; unlock it first"),
+        ("muted-accepted-on-video", AI,
+         "    if (command.contains(QStringLiteral(\"muted\")) && !isAudio) {", "    if (false) {"),
+    ],
 }
 
 

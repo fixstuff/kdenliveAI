@@ -39,7 +39,7 @@ Status: `todo` · `doing` · `done <commit>`.
 | 1 | Keyframes, and reading/editing an effect after it is added | done (see Log) |
 | 2 | Changing what is already placed: compositions (params, keyframes, move, resize, delete), subtitles (edit, delete), guides (list, move, rename, delete), effect reorder (enable/disable landed in phase 1) | done (see Log) |
 | 3 | Clip speed and reverse (3a, done); time remap = keyframed speed (3b, todo after phase 4) | 3a done |
-| 4 | Tracks: delete, mute, hide, lock, rename; report mute | todo |
+| 4 | Tracks: delete, mute, hide, lock, rename; report mute | done (see Log) |
 | 5 | Groups (group/ungroup) and clip markers | todo |
 | 6 | Titles: alignment, layout, multiple lines and styles | todo |
 | 7 | Bin: folders, delete, rename, clip properties, proxies | todo |
@@ -136,6 +136,8 @@ read off the pixels.
 ## Log
 
 Newest first. One line per landed step: what, commit, test result.
+
+- 2026-10-07 phase 4: track_set (name/locked/muted/hidden, one undo step), track_delete; timeline_list reports muted/hidden. No engine change needed: MLT's track "hide" property, as the track header writes it. features 125/125 (mute proven on a rendered file, -24 → -91 dB), e2e 86/86, mutants 5/5.
 
 - 2026-10-07 phase 3a: clip_speed (+ speed in timeline_list). features 107/107 (P1-P3), e2e 86/86, mutants 4/4.
 

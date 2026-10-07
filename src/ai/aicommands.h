@@ -83,6 +83,8 @@ private:
 
     static bool cmdTimelineList(const QJsonObject &command, QJsonObject &result, QString &error);
     static bool cmdTrackAdd(const QJsonObject &command, QJsonObject &result, QString &error);
+    static bool cmdTrackSet(const QJsonObject &command, QJsonObject &result, QString &error);
+    static bool cmdTrackDelete(const QJsonObject &command, QJsonObject &result, QString &error);
 
     static bool cmdClipInsert(const QJsonObject &command, QJsonObject &result, QString &error);
     static bool cmdClipMove(const QJsonObject &command, QJsonObject &result, QString &error);

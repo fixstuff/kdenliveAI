@@ -93,7 +93,7 @@ JSON Schema. The set, in workflow order:
 | `project_new`, `project_open`, `project_save`, `project_info` | project life cycle. `project_new` takes optional `width`/`height`/`fps` (builds a simplified custom profile — square pixels, progressive, Rec.709 — see Limitations; NTSC rates such as 29.97 get their exact N×1000/1001 fraction) or an exact profile id. `project_new` and `project_open` refuse while the open project has unsaved changes — save first, or pass `discard_changes: true` — because Kdenlive would otherwise stop on its modal "Save changes?" box. `project_open` refuses a media file (that is `bin_add`'s job). Neither shows a recovery or missing-media prompt: see No prompts below for `autosave` and `missing_media`. `project_save` without a path uses the project's existing file; with a path it creates or overwrites, subtitle files (`<project>.ass`) included, with no overwrite prompt |
 | `bin_add`, `bin_list`, `bin_add_color`, `bin_add_title` | the project bin. `bin_add` checks every path before adding any, adds them as one undo step, and waits for each clip to finish analysis, bounded by `timeout_ms`. `bin_list` includes the timeline itself as a `sequence` clip, as Kdenlive's bin does |
 | `timeline_list` | every track (id, `name` = the positional tag such as V1/A2, `label` = the track's own name, audio/video, locked) with its clips (id, bin id, position, in, out, duration, name), plus compositions (with the `a_track` each blends against: a track id, `"background"`, or null for automatic) and guides |
-| `track_add` | add an audio or video track; its `name` comes back as `label` in `timeline_list` |
+| `track_add`, `track_set`, `track_delete` | add an audio or video track (its `name` comes back as `label` in `timeline_list`); rename, lock, mute (audio) or hide (video) one, as one undo step through the same track properties the track header's buttons set; delete one with everything on it (a locked track is refused). `timeline_list` reports `locked` and `muted`/`hidden` |
 | `clip_insert`, `clip_move`, `clip_cut`, `clip_resize`, `clip_delete` | place and edit clips on the timeline. `clip_insert` of a clip with picture and sound on a video track brings the sound onto that track's mirror audio track, grouped, and returns `audio_clip_id` / `audio_track_id`; when the mirror is missing (a video track added later) or occupied, the picture lands alone and `audio_not_placed` says why. Each fails cleanly (no half-apply) if the edit would overlap another clip. `clip_delete` is all or nothing, as one undo step |
 | `clip_speed` | a clip's playback speed in percent, as the Clip Speed dialog sets it: the length changes with it, the audio half follows, a negative speed plays backwards. Refused with the reason for a colour/image/title clip, when the longer clip would not fit before what follows, or below one frame. `timeline_list` reports each clip's `speed` |
 | `effect_list`, `effect_add`, `clip_effects`, `effect_remove` | effects on a timeline clip. `effect_add` acts on the one clip named, never on the rest of its group; its `params` land on the row it just added, and an unknown parameter name changes nothing |
@@ -222,12 +222,6 @@ is currently undone, so a build pass gone wrong can be walked back precisely.
   It is checked before anything is inserted. Omitting `a_track` leaves
   Kdenlive's own automatic choice in place (the next video track down),
   exactly like a freshly-dropped composition in the timeline UI.
-- **`timeline_list`** does not report a track's mute state. `TrackModel`'s
-  `isMute()` is only reachable through `TimelineModel`'s own friend list,
-  and there is no public `TimelineModel` wrapper for it (there is one for
-  `locked`, `trackIsLocked()`, which is used). Muting a track from this
-  channel is not implemented at all for the same reason. (Needs a
-  change to `src/timeline2/model/` to add one.)
 - **`render_status`** progress is coarse: `running` / `done`, an exit code,
   and `progress` is `-1` (unknown) while running and `100` once the job has
   actually finished and the output file exists. `kdenlive_render`'s own
