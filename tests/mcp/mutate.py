@@ -131,7 +131,18 @@ MUTANTS = {
         ("otio-no-wait", AI, "    while (pCore->currentDoc() && pCore->currentDoc()->loading && timer.elapsed() < timeoutMs) {",
          "    while (false && timer.elapsed() < timeoutMs) {"),
     ],
+    "11": [
+        ("unattended-flag-ignored", "src/main.cpp", "    Core::setUnattendedLaunch(parser.isSet(unattendedOption));",
+         "    Core::setUnattendedLaunch(false);"),
+        ("crash-prompt-not-skipped", "src/core.cpp", "        if (lockFile.exists() && s_unattendedLaunch) {", "        if (false) {"),
+        ("autosave-prompt-not-skipped", "src/project/projectmanager.cpp", "        (!m_unattended && Core::unattendedLaunch())) {",
+         "        false) {"),
+    ],
 }
+
+# Phases tested by tests/mcp/recovery.py (several instances, crashes) rather
+# than the features suite.
+RECOVERY_PHASES = {"11"}
 
 
 def main():
@@ -169,7 +180,8 @@ def main():
                 continue
             subprocess.run(["cmake", "--install", "build", "--prefix", str(prefix)], cwd=REPO, capture_output=True, check=True)
             env = dict(os.environ, SUITE="features", PHASES=phase)
-            t = subprocess.run(["timeout", "900", str(REPO / "tests/mcp/run_headless.sh"), str(scratch / f"w-{name}"), str(prefix)],
+            runner = "tests/mcp/run_recovery.sh" if phase in RECOVERY_PHASES else "tests/mcp/run_headless.sh"
+            t = subprocess.run(["timeout", "1500", str(REPO / runner), str(scratch / f"w-{name}"), str(prefix)],
                                cwd=REPO, capture_output=True, text=True, env=env)
             fails = [line for line in t.stdout.splitlines() if line.startswith("FAIL")]
             finished = any(line.endswith(" passed") for line in t.stdout.splitlines())

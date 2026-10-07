@@ -367,6 +367,10 @@ int main(int argc, char *argv[])
     parser.addOption(mcpPortOption);
     QCommandLineOption noMcpOption(QStringLiteral("no-mcp"), i18n("Do not serve the AI control channel (MCP) for this launch."));
     parser.addOption(noMcpOption);
+    QCommandLineOption unattendedOption(QStringLiteral("unattended"),
+                                        i18n("Ask nothing at startup, for an AI or a script driving Kdenlive: no crash or "
+                                             "auto-save recovery question, no welcome screen. Auto-saves stay on disk."));
+    parser.addOption(unattendedOption);
 
     parser.addPositionalArgument(QStringLiteral("file"), i18n("Kdenlive document to open."));
     parser.addPositionalArgument(QStringLiteral("rendering"), i18n("Output file for rendered video."));
@@ -390,6 +394,7 @@ int main(int argc, char *argv[])
         }
     }
     MainWindow::setMcpLaunchOverride(parser.isSet(noMcpOption), mcpPort);
+    Core::setUnattendedLaunch(parser.isSet(unattendedOption));
 
     QUrl renderUrl;
     QString presetName;
@@ -553,7 +558,8 @@ int main(int argc, char *argv[])
 
     KDDockWidgets::initFrontend(KDDockWidgets::FrontendType::QtWidgets);
 
-    if (!Core::build(packageType, false, parser.isSet(debugOption), app.url.isEmpty() && clipsToLoad.isEmpty() && !parser.isSet(disableWelcome))) {
+    if (!Core::build(packageType, false, parser.isSet(debugOption),
+                     app.url.isEmpty() && clipsToLoad.isEmpty() && !parser.isSet(disableWelcome) && !parser.isSet(unattendedOption))) {
         // App is crashing, delete config files and restart
         result = EXIT_CLEAN_RESTART;
     } else {

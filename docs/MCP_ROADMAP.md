@@ -48,7 +48,7 @@ Status: `todo` · `doing` · `done <commit>`.
 | 8 | Project settings after creation; render options (range, custom params) | done (see Log) |
 | 9 | `otio_import` (OpenTimelineIO interchange, the external render path) | done (see Log) |
 | 10 | Audio mixer (track volume/pan), multicam, speech-to-text, object tracking and masks: each assessed, built if feasible headless | todo |
-| 11 | Kdenlive's own startup prompts (crash splash, autosave recovery) answerable unattended | todo |
+| 11 | Kdenlive's own startup prompts (crash splash, autosave recovery) answerable unattended | done (see Log) |
 | 12 | F5: unattended state scoped so a person's own File > Open is never auto-cancelled | todo |
 
 ## Phase 1 — keyframes and effect editing
@@ -182,6 +182,8 @@ read off the pixels.
 ## Log
 
 Newest first. One line per landed step: what, commit, test result.
+
+- 2026-10-07 phase 11: `--unattended` launch flag (no crash question, no autosave-recovery question, no welcome screen; autosaves left for the project tools). recovery.py scenario U: 55/55, mutants 3/3 (mutate.py now runs recovery.py for phase 11).
 
 - 2026-10-07 phase 9: otio_import (new project only), otio_export; round trip gives back the same cuts and the guide. features P9 8/8, e2e 86/86, mutants 3/3.
 

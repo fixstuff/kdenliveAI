@@ -50,7 +50,15 @@ For one launch, the command line wins:
 ```
 kdenlive --mcp-port=8396      # serve on another port
 kdenlive --no-mcp             # do not serve
+kdenlive --unattended         # ask nothing at startup (for an AI or a script)
 ```
+
+`--unattended` is for a Kdenlive that nobody is watching: no crash
+question, no "recover the auto-save?" question, no welcome screen. Auto-saves
+are left on disk; `project_new` / `project_open` report them and take
+`autosave: "recover"` or `"ignore"`. A project file given on the command
+line is not covered: opening it may still ask about missing media, so launch
+without one and use `project_open`, which never asks.
 
 `--mcp-port` must be a port number from 1 to 65535; anything else stops
 the launch with an error rather than starting with the channel silently
@@ -264,12 +272,14 @@ is currently undone, so a build pass gone wrong can be walked back precisely.
   to itself is what Kdenlive's document checker flags on open, and that
   check opens a modal dialog. So the default font is the system UI font as
   it resolves, and a `style.font` that is not installed is refused.
-- **A prompt Kdenlive shows on its own is still a person's to answer.** At
-  startup, after a crash, Kdenlive asks whether to recover the unsaved
-  project's auto-save before any tool can run; the server already listens,
-  and every tool call is refused with that dialog's text (see No prompts
-  above) until someone answers it. The QML "crashed on last start" splash
-  is the same kind of startup prompt.
+- **Kdenlive's own startup questions** come before the MCP server exists, so
+  no tool can answer them: after a crash, it asks whether to recover the
+  unsaved project's auto-save, and the "crashed on last start" screen
+  offers a config reset; there is also the welcome screen. Launch with
+  `--unattended` and none of them is shown: the crash is logged, settings
+  stay as they are, and auto-saves stay on disk for `project_new` /
+  `project_open` to report (see No prompts). Without the flag, every tool
+  call is refused with the startup dialog's text until someone answers it.
 - **No settings-dialog page yet** for `ai/mcp_enabled` / `ai/mcp_port` (see
   Settings and flags above) — change them by editing the config file or
   with the launch flags.
@@ -285,7 +295,7 @@ is currently undone, so a build pass gone wrong can be walked back precisely.
   and the dispatch (`execute()`)
 - `src/mainwindow.{h,cpp}` — `startMcpServer()` / `restartMcpServer()`, and
   the one call to `startMcpServer()` at the end of `MainWindow::init()`
-- `src/main.cpp` — `--mcp-port=` / `--no-mcp`, recorded via
+- `src/main.cpp` — `--mcp-port=` / `--no-mcp` / `--unattended` (`Core::setUnattendedLaunch`), recorded via
   `MainWindow::setMcpLaunchOverride()` before the window is built
 - `src/kdenlivesettings.kcfg` (group `ai`) — `mcp_enabled`, `mcp_port`
 - `tests/mcp/e2e.py` — drives a running Kdenlive through the real protocol:

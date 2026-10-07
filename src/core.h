@@ -91,6 +91,12 @@ public:
      */
     static bool build(LinuxPackageType packageType, bool testMode = false, bool debugMode = false, bool showWelcome = true);
 
+    /** @brief kdenliveAI: launched with --unattended. Nothing is asked at startup
+     *  (crash on last start, autosave recovery, welcome screen); an unsaved
+     *  project's autosave is left on disk for the MCP project tools to report. */
+    static void setUnattendedLaunch(bool unattended);
+    static bool unattendedLaunch();
+
     void initHeadless(const QUrl &url);
 
     /**

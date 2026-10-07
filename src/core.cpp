@@ -110,6 +110,18 @@ void Core::finishShutdown()
 
 Core::~Core() {}
 
+static bool s_unattendedLaunch = false;
+
+void Core::setUnattendedLaunch(bool unattended)
+{
+    s_unattendedLaunch = unattended;
+}
+
+bool Core::unattendedLaunch()
+{
+    return s_unattendedLaunch;
+}
+
 bool Core::build(LinuxPackageType packageType, bool testMode, bool debugMode, bool showWelcome)
 {
     if (m_self) {
@@ -158,7 +170,10 @@ bool Core::build(LinuxPackageType packageType, bool testMode, bool debugMode, bo
         // TODO: Check for upgrades
 
         QFile lockFile(QDir::temp().absoluteFilePath(QStringLiteral("kdenlivelock")));
-        if (lockFile.exists()) {
+        if (lockFile.exists() && s_unattendedLaunch) {
+            // Nobody is there to answer; start as usual and change nothing.
+            qWarning() << "Kdenlive crashed on last startup; --unattended, so not asking, settings unchanged";
+        } else if (lockFile.exists()) {
             // a previous instance crashed, propose some actions
             if (KdenliveSettings::gpu_accel()) {
                 // Propose to disable movit

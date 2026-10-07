@@ -769,7 +769,9 @@ bool ProjectManager::checkForBackupFile(const QUrl &url, bool newFile)
     // Unattended, recover only when asked to for this very file; otherwise
     // leave every autosave exactly as it is (no prompt, nothing removed), so
     // a person can still recover it later.
-    if (m_unattended && !(m_unattended->autosave == Unattended::Autosave::Recover && url == m_unattended->target)) {
+    // An --unattended launch has nobody to ask either, for its whole run.
+    if ((m_unattended && !(m_unattended->autosave == Unattended::Autosave::Recover && url == m_unattended->target)) ||
+        (!m_unattended && Core::unattendedLaunch())) {
         return false;
     }
     // Check for autosave file that belong to the url we passed in.

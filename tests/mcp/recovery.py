@@ -36,14 +36,18 @@ class Instance:
     startup lock lives in QDir::temp(); a shared one would make every second
     instance think the first had crashed)."""
 
-    def __init__(self, prefix, work, name, port):
+    def __init__(self, prefix, work, name, port, args=(), crashed_last_start=False):
         self.name = name
         self.port = port
         tmp = work / f"tmp-{name}"
         tmp.mkdir(parents=True, exist_ok=True)
+        if crashed_last_start:
+            # The marker Kdenlive leaves while it runs; finding it at startup
+            # means the last start crashed (Core::build).
+            (tmp / "kdenlivelock").write_bytes(b"")
         env = dict(os.environ, TMPDIR=str(tmp))
         self.log = work / f"kdenlive-{name}.log"
-        self.proc = subprocess.Popen([str(prefix / "bin" / "kdenlive"), f"--mcp-port={port}"], env=env,
+        self.proc = subprocess.Popen([str(prefix / "bin" / "kdenlive"), f"--mcp-port={port}", *args], env=env,
                                      stdout=open(self.log, "wb"), stderr=subprocess.STDOUT)
         self.client = Client(f"http://127.0.0.1:{port}/mcp")
 
@@ -325,6 +329,25 @@ def main():
         expect_error(r, "E: a tool call is refused and names the dialog",
                      lambda: e.client.call("project_info"), "dialog")
         r.check("E: the prompt still holds the autosave", untitled_stale in stale_snapshot())
+        e.kill()
+
+        # ---- U: the same start, launched --unattended, after a crash -----------
+        # No startup question at all: not the autosave recovery prompt E
+        # showed, not the crashed-on-last-start one. The autosave stays put
+        # for the project tools to report.
+        before_u = stale_snapshot()
+        u = Instance(prefix, work, "U", 8415, args=("--unattended",), crashed_last_start=True)
+        instances.append(u)
+        r.check("U: --unattended starts and serves", u.wait_ready(), f"log {u.log}")
+        try:
+            info = u.client.call("project_info")
+            r.check("U: tools answer at once (no startup dialog)", "fps" in info, str(info)[:160])
+        except ToolError as ex:
+            r.bad("U: tools answer at once (no startup dialog)", ex.text)
+        r.check("U: the crash was noticed and not asked about", "crashed on last startup; --unattended" in u.log.read_text(errors="replace"))
+        r.check("U: the autosave is left byte for byte", stale_snapshot() == before_u)
+        expect_error(r, "U: project_new still reports the orphaned autosave", lambda: u.client.call("project_new"), "autosave")
+        u.kill()
 
     return finish()
 

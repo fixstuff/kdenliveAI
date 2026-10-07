@@ -11,7 +11,7 @@ REPO=$(cd "$(dirname "$0")/../.." && pwd)
 W=${1:?usage: run_recovery.sh WORKDIR [PREFIX]}
 PREFIX=${2:-$HOME/.local/kdenliveAI}
 [ -x "$PREFIX/bin/kdenlive" ] || { echo "no installed kdenlive in $PREFIX (ninja -C build install)"; exit 2; }
-for port in 8411 8412 8413 8414; do
+for port in 8411 8412 8413 8414 8415; do
     if curl -sf -m 2 "http://127.0.0.1:$port/health" >/dev/null; then
         echo "something already serves 127.0.0.1:$port — stop it first"; exit 2
     fi
