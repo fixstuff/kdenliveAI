@@ -101,7 +101,7 @@ JSON Schema. The set, in workflow order:
 | `project_new`, `project_open`, `project_save`, `project_info` | project life cycle. `project_new` takes optional `width`/`height`/`fps` (builds a simplified custom profile — square pixels, progressive, Rec.709 — see Limitations; NTSC rates such as 29.97 get their exact N×1000/1001 fraction) or an exact profile id. `project_new` and `project_open` refuse while the open project has unsaved changes — save first, or pass `discard_changes: true` — because Kdenlive would otherwise stop on its modal "Save changes?" box. `project_open` refuses a media file (that is `bin_add`'s job). Neither shows a recovery or missing-media prompt: see No prompts below for `autosave` and `missing_media`. `project_save` without a path uses the project's existing file; with a path it creates or overwrites, subtitle files (`<project>.ass`) included, with no overwrite prompt |
 | `bin_add`, `bin_list`, `bin_add_color`, `bin_add_title` | the project bin. `bin_add` checks every path before adding any, adds them as one undo step, and waits for each clip to finish analysis, bounded by `timeout_ms`. `bin_list` includes the timeline itself as a `sequence` clip, as Kdenlive's bin does |
 | `bin_folder_add`, `bin_rename`, `bin_move`, `bin_delete` | bin folders (nested), renaming clips and folders, moving them into folders (never a folder into itself), deleting all or nothing. Where Kdenlive asks first, `bin_delete` refuses unless told: `remove_from_timeline` for a clip in use, `with_contents` for a non-empty folder; a sequence is never deleted. It waits for the clips' background jobs first: deleting a clip while it loads deadlocks Kdenlive. `bin_list` gives each clip's `folder_id`, the folders and `root_folder_id` |
-| `bin_clip_info`, `bin_clip_set`, `bin_proxy` | one clip in detail (size, fps, codecs, streams, proxy state, whether the timeline uses it, `video_enabled`/`audio_enabled`), and the Clip Properties panel's changes: name, description, a still's length, video/audio on or off, forced aspect/fps/field order/colour space, stream choice, audio delay. Make or drop proxies, waiting for each proxy to be in use |
+| `bin_clip_info`, `bin_clip_set`, `bin_proxy` | one clip in detail (size, fps, codecs, streams, proxy state, whether the timeline uses it, `video_enabled`/`audio_enabled`), and the Clip Properties panel's changes: name, description, a still's length, video/audio on or off, forced aspect/fps/field order/colour space, stream choice, audio delay. Turning video or audio off changes the bin clip, which is what later insertions get; uses already on the timeline keep theirs (Kdenlive builds each placed use its own producer); to silence or blank a placed clip, delete that part or mute/hide its track. Make or drop proxies, waiting for each proxy to be in use |
 | `bin_add_title`, `title_get`, `title_update` | title clips in Kdenlive's own title format (editable later in its title editor): any number of text items (font, size, color, weight, italic, underline, multi-line text aligned left/center/right inside its box, letter and line spacing, outline, shadow), placed by x/y or by h/v anchors with a margin, plus rectangles and images, over a background color. Text is measured with its font so a centred item really is centred. `title_update` replaces a title's content (and length) the way the title editor's OK does, as one undo step; every use of the clip changes |
 | `timeline_list` | every track (id, `name` = the positional tag such as V1/A2, `label` = the track's own name, audio/video, locked) with its clips (id, bin id, position, in, out, duration, name), plus compositions (with the `a_track` each blends against: a track id, `"background"`, or null for automatic) and guides |
 | `track_add`, `track_set`, `track_delete` | add an audio or video track (its `name` comes back as `label` in `timeline_list`); rename, lock, mute (audio) or hide (video) one, as one undo step through the same track properties the track header's buttons set; delete one with everything on it (a locked track is refused). `timeline_list` reports `locked` and `muted`/`hidden` |
@@ -231,9 +231,13 @@ timeline's frame 0.
 - A mask (the Rotoscoping effect's `spline`) is a polygon in pixels,
   `[[x, y], ...]`, at least three points with sharp corners: one value for a
   fixed mask (`effect_set`), or keyframes to move it (`effect_keyframes`).
-- Not writable here yet: the fake rect/point parameters (one widget over
-  several MLT properties, used by Vignette) and UI-only parameter types.
-  `effect_params` marks each with `settable` / `keyframable`.
+- A "fake" point or rect (one widget over several MLT properties, such as
+  Vignette's centre) takes its widget's value, e.g. `"0.25 0.5"` as
+  fractions of the frame, fixed or keyframed; Kdenlive spreads it onto the
+  real properties.
+- Not writable here: UI-only parameter types (buttons, read-only, hidden,
+  analysis jobs: see `effect_analyse`). `effect_params` marks each with
+  `settable` / `keyframable`.
 
 ### Undoing
 

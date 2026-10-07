@@ -189,6 +189,9 @@ MUTANTS["8"] += [
     ("monitor-refresh-unguarded", "src/monitor/monitor.cpp", "    if (!timeline || !pCore->currentDoc() || !timeline->model()) {\n        return;\n    }\n", ""),
 ]
 
+MUTANTS["1b"].append(("fake-point-not-keyframable", AI, "        type == ParamType::Roto_spline || type == ParamType::AnimatedFakePoint || type == ParamType::AnimatedFakeRect;",
+                      "        type == ParamType::Roto_spline;"))
+
 MUTANTS["12"] = [
     ("no-input-blocker", AI, "    const UserInputBlocker blockInput;\n", ""),
 ]

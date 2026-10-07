@@ -1385,6 +1385,18 @@ def phase1b(c, r, shots, out, media_dir):
     r.check(P + "mask keyframes are one undo step", len(c.call("effect_params", {"clip_id": clip, "row": 0})["params"][0]["keyframes"]) == 1)
     expect_error(r, P + "a mask needs three points", lambda: c.call("effect_set", {"clip_id": clip, "row": 0, "params": {"spline": [[0, 0], [5, 5]]}}),
                  "at least three")
+    # Vignette's centre is a "fake point": one widget over the MLT x and y
+    # properties, as fractions of the frame.
+    c.call("effect_add", {"clip_id": clip, "effect_id": "vignette"})
+    row = len(c.call("clip_effects", {"clip_id": clip})["effects"]) - 1
+    c.call("effect_enable", {"clip_id": clip, "row": 0, "enabled": False})
+    res = c.call("effect_keyframes", {"clip_id": clip, "row": row, "param": "kdenlive:point",
+                                      "keyframes": [{"frame": 0, "value": "0.25 0.5"}, {"frame": 50, "value": "0.75 0.5"}]})
+    r.check(P + "a fake point's keyframes read back", [k["value"] for k in res["keyframes"]] == ["0.25 0.5", "0.75 0.5"], json.dumps(res["keyframes"]))
+    l0, r0 = shots.at(0, "iw/4:ih:0:0"), shots.at(0, "iw/4:ih:iw*3/4:0")
+    l50, r50 = shots.at(50, "iw/4:ih:0:0"), shots.at(50, "iw/4:ih:iw*3/4:0")
+    r.check(P + "rendered: the vignette's bright centre moves from left to right", l0 > r0 + 50 and r50 > l50 + 50,
+            f"frame 0 L{l0:.0f} R{r0:.0f}, frame 50 L{l50:.0f} R{r50:.0f}")
     expect_error(r, P + "mask points are [x, y]", lambda: c.call("effect_set", {"clip_id": clip, "row": 0, "params": {"spline": [[0], [5, 5], [9, 9]]}}),
                  "[x, y]")
 

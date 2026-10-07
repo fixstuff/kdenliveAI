@@ -230,8 +230,10 @@ read off the pixels.
    deleting a bin clip during its own load (same owner), where abort still
    needs the lock the deletion holds.
 2. **Parameters not yet writable** (phase 1): the rotoscoping spline is done
-   (masks as pixel polygons, fixed or keyframed; P1b 7/7, mutants 3/3). Still
-   open: the fake rect/point parameters (only Vignette uses them).
+   (masks as pixel polygons, fixed or keyframed; P1b 7/7, mutants 3/3). The
+   fake rect/point parameters are done too: Kdenlive's model already spreads
+   them onto the real properties, so they only needed opening up (Vignette's
+   centre keyframed left to right, proven on pixels; mutant caught).
 3. **A frame-rate change** in project_settings_set (phase 8): done, through
    Kdenlive's own converter (saveWithUpdatedProfile), its questions refused
    first. Found on the way: a Kdenlive crash. The monitor's refresh timer
@@ -239,13 +241,20 @@ read off the pixels.
    updateTimelineProducer). Now guarded at the source; the mutant without
    the guard crashes every time.
 4. **Turning a clip's video off does not reach its uses already on the
-   timeline** over MCP (phase 7 note). Check what the GUI does first.
+   timeline**: checked with the fixed screenshot, and it is Kdenlive's
+   design, not a tool bug. Each placed use of an A/V clip gets its own track
+   producer, built with video forced on (`set.test_image=0`,
+   projectclip.cpp:1037). The bin clip's switch governs what later
+   insertions get. Documented in MCP.md; to drop a placed clip's picture,
+   delete its video part or hide the track.
 5. **Blocked, needs a decision (downloads):** speech-to-text (Whisper or Vosk
    and a model) and the AI object mask (SAM models).
 
 ## Log
 
 Newest first. One line per landed step: what, commit, test result.
+
+- 2026-10-07 open items: frame-rate change via saveWithUpdatedProfile (+ Kdenlive monitor crash fixed at source); fake point/rect parameters; video-off on placed uses found to be Kdenlive's design (documented). Full suites before the fake-param change: features 306/306, e2e 86/86, recovery 55/55; after it, phases 1/1b/2 101/101.
 
 - 2026-10-07 masks + screenshot fix: rotoscoping spline settable/keyframable as pixel polygons (P1b 7/7, mutants 3/3). frame_screenshot now takes the frame from the timeline sought on the GUI thread. It used the monitor producer's frame wherever its asynchronous seek had got to, and under load returned the previous position's frame. Not mutation-provable (timing): the full suite failed 2/2 before and passed 302/302 twice after; e2e 86/86.
 

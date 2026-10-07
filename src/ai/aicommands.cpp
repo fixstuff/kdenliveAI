@@ -530,6 +530,10 @@ bool paramSettable(ParamType type)
     case ParamType::Keywords:
     case ParamType::Fontfamily:
     case ParamType::Roto_spline:
+    case ParamType::FakePoint:
+    case ParamType::AnimatedFakePoint:
+    case ParamType::FakeRect:
+    case ParamType::AnimatedFakeRect:
         return true;
     default:
         return false;
@@ -541,7 +545,7 @@ bool paramSettable(ParamType type)
 bool paramKeyframable(ParamType type)
 {
     return type == ParamType::KeyframeParam || type == ParamType::AnimatedRect || type == ParamType::AnimatedPoint || type == ParamType::Color ||
-        type == ParamType::Roto_spline;
+        type == ParamType::Roto_spline || type == ParamType::AnimatedFakePoint || type == ParamType::AnimatedFakeRect;
 }
 
 bool paramIsNumber(ParamType type)
