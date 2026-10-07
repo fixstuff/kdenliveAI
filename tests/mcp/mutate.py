@@ -125,6 +125,12 @@ MUTANTS = {
         ("proxy-setting-misnamed", AI, "{QStringLiteral(\"enabled\"), QStringLiteral(\"enableproxy\")},",
          "{QStringLiteral(\"enabled\"), QStringLiteral(\"enable_proxy\")},"),
     ],
+    "9": [
+        ("otio-missing-media-unchecked", AI, "    if (!missing.isEmpty()) {", "    if (false) {"),
+        ("otio-parse-unchecked", AI, "    if (!timeline || OTIO_NS::is_error(otioError)) {", "    if (false) {"),
+        ("otio-no-wait", AI, "    while (pCore->currentDoc() && pCore->currentDoc()->loading && timer.elapsed() < timeoutMs) {",
+         "    while (false && timer.elapsed() < timeoutMs) {"),
+    ],
 }
 
 

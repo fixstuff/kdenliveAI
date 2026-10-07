@@ -46,7 +46,7 @@ Status: `todo` · `doing` · `done <commit>`.
 | 6 | Titles: alignment, layout, multiple lines and styles | done (see Log) |
 | 7 | Bin: folders, delete, rename, clip properties, proxies | done (see Log) |
 | 8 | Project settings after creation; render options (range, custom params) | done (see Log) |
-| 9 | `otio_import` (OpenTimelineIO interchange, the external render path) | todo |
+| 9 | `otio_import` (OpenTimelineIO interchange, the external render path) | done (see Log) |
 | 10 | Audio mixer (track volume/pan), multicam, speech-to-text, object tracking and masks: each assessed, built if feasible headless | todo |
 | 11 | Kdenlive's own startup prompts (crash splash, autosave recovery) answerable unattended | todo |
 | 12 | F5: unattended state scoped so a person's own File > Open is never auto-cancelled | todo |
@@ -171,9 +171,19 @@ read off the pixels.
   (`render_start` `export_metadata`, on by default). A title with spaces
   arrives intact in the file.
 
+## Phase 9 notes
+
+- Kdenlive's `OtioImport::importFile(path, newDocument=false)` deletes every
+  track the open project already had (`importTimeline`, "Delete the default
+  tracks"), with no undo. Only File > Import's new-project path is offered.
+- Media missing from an .otio would be imported silently as missing clips
+  (the mutant without the check proved it does not hang); refused instead.
+
 ## Log
 
 Newest first. One line per landed step: what, commit, test result.
+
+- 2026-10-07 phase 9: otio_import (new project only), otio_export; round trip gives back the same cuts and the guide. features P9 8/8, e2e 86/86, mutants 3/3.
 
 - 2026-10-07 phase 8: project_settings_get/_set, profile_list; render_start params/two_pass/embed_subtitles/audio_file_per_track/split_at_guides/export_metadata (+ RenderRequest::overridePresetParams). features P8 16/16 (full suite before the extra checks: 222/222), e2e 86/86, mutants 5/5 (one dropped as unobservable, see notes).
 

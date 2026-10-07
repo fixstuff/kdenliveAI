@@ -19,6 +19,9 @@ SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
 #include "doc/documentchecker.h"
 #include "doc/kdenlivedoc.h"
 #include "mainwindow.h"
+#include "otio/otioexport.h"
+#include "otio/otioimport.h"
+#include <opentimelineio/externalReference.h>
 #include "effects/effectsrepository.hpp"
 #include "effects/effectstack/model/abstracteffectitem.hpp"
 #include "effects/effectstack/model/effectitemmodel.hpp"
@@ -1386,6 +1389,8 @@ bool AiCommands::execute(const QJsonObject &command, QJsonObject &result, QStrin
         {QStringLiteral("project_settings_get"), &AiCommands::cmdProjectSettingsGet},
         {QStringLiteral("project_settings_set"), &AiCommands::cmdProjectSettingsSet},
         {QStringLiteral("profile_list"), &AiCommands::cmdProfileList},
+        {QStringLiteral("otio_import"), &AiCommands::cmdOtioImport},
+        {QStringLiteral("otio_export"), &AiCommands::cmdOtioExport},
         {QStringLiteral("bin_add"), &AiCommands::cmdBinAdd},
         {QStringLiteral("bin_list"), &AiCommands::cmdBinList},
         {QStringLiteral("bin_folder_add"), &AiCommands::cmdBinFolderAdd},
@@ -2581,7 +2586,6 @@ bool AiCommands::cmdTimelineList(const QJsonObject &, QJsonObject &result, QStri
         // come from the track's MLT "hide" property (see trackMuted).
         QJsonObject trackEntry;
         describeTrack(timeline, trackId, trackEntry);
-        const bool isAudio = timeline->isAudioTrack(trackId);
 
         QJsonArray clips;
         const std::unordered_set<int> items = timeline->getItemsInRange(trackId, 0, -1, true);
@@ -3841,6 +3845,147 @@ bool AiCommands::cmdCompositionDelete(const QJsonObject &command, QJsonObject &r
         }
     }
     return cmdClipDelete(QJsonObject{{QStringLiteral("clip_ids"), ids}}, result, error);
+}
+
+// ===========================================================================
+// OpenTimelineIO
+//
+// Kdenlive's own importer and exporter (src/otio), the File > Import/Export
+// OpenTimelineIO actions. Both show a KMessageBox when the OTIO library
+// reports an error; the checks here come first so they never do.
+// ===========================================================================
+
+// OtioImport::resolveFile, which is private: a media path in the OTIO file,
+// relative paths taken from the file's own folder.
+static QString otioResolveFile(const QString &file, const QFileInfo &timelineFile)
+{
+    const QUrl url = QUrl::fromLocalFile(file);
+    QFileInfo out(url.isValid() ? url.toLocalFile() : file);
+    if (out.isRelative()) {
+        out = QFileInfo(timelineFile.path(), out.filePath());
+    }
+    return out.filePath();
+}
+
+bool AiCommands::cmdOtioImport(const QJsonObject &command, QJsonObject &result, QString &error)
+{
+    ProjectManager *pm = pCore->projectManager();
+    const QString path = command.value(QStringLiteral("path")).toString();
+    const QFileInfo info(path);
+    if (path.isEmpty() || !info.isAbsolute() || !info.isFile()) {
+        error = QStringLiteral("path must be an absolute path to an .otio file");
+        return false;
+    }
+    OTIO_NS::ErrorStatus otioError;
+    OTIO_NS::SerializableObject::Retainer<OTIO_NS::Timeline> timeline(
+        dynamic_cast<OTIO_NS::Timeline *>(OTIO_NS::Timeline::from_json_file(path.toStdString(), &otioError)));
+    if (!timeline || OTIO_NS::is_error(otioError)) {
+        error = QStringLiteral("not an OpenTimelineIO timeline: %1").arg(QString::fromStdString(otioError.details));
+        return false;
+    }
+    QStringList missing;
+    int clipCount = 0;
+    for (const auto &clip : timeline->find_clips()) {
+        ++clipCount;
+        if (const auto *ref = dynamic_cast<OTIO_NS::ExternalReference *>(clip->media_reference())) {
+            const QString file = otioResolveFile(QString::fromStdString(ref->target_url()), info);
+            if (!QFileInfo::exists(file) && !missing.contains(file)) {
+                missing << file;
+            }
+        }
+    }
+    if (!missing.isEmpty()) {
+        // The importer would bring them in as missing clips without a word;
+        // refused instead, as project_open refuses missing media, so the
+        // caller decides.
+        error = QStringLiteral("the timeline uses media that is not there: %1. Nothing was imported").arg(missing.join(QStringLiteral(", ")));
+        return false;
+    }
+    const double otioFps = timeline->duration().rate();
+    // Always into a new project, as File > Import does: asked to import into
+    // the open project, OtioImport deletes every track that project already
+    // had, with no undo step (OtioImport::importTimeline, "Delete the default
+    // tracks"), so that is not offered.
+    ProjectManager::Unattended unattended;
+    if (!checkAutosave(command, ProjectManager::untitledUrl(), true, false, unattended, result, error) || !mayReplaceProject(command, error)) {
+        return false;
+    }
+    if (pCore->window() && pCore->window()->hasRunningTask()) {
+        error = QStringLiteral("a running task keeps the project busy; wait for it to finish, then retry. Nothing was imported");
+        return false;
+    }
+    static OtioImport *importer = nullptr;
+    if (!importer) {
+        importer = new OtioImport(pCore->window());
+    }
+    KdenliveDoc *before = pCore->currentDoc();
+    {
+        UnattendedScope scope(pm, unattended);
+        importer->importFile(path, true);
+    }
+    if (pCore->currentDoc() == before) {
+        error = QStringLiteral("Kdenlive did not start a new project for the import (a background task may still be running); retry");
+        return false;
+    }
+    // The importer adds the media to the bin, then builds the timeline once
+    // every clip has loaded (asynchronously); it clears the document's
+    // loading flag when it is done.
+    const int timeoutMs = qMax(0, command.contains(QStringLiteral("timeout_ms")) ? command.value(QStringLiteral("timeout_ms")).toInt() : 60000);
+    QElapsedTimer timer;
+    timer.start();
+    while (pCore->currentDoc() && pCore->currentDoc()->loading && timer.elapsed() < timeoutMs) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
+    }
+    if (!pCore->currentDoc() || pCore->currentDoc()->loading) {
+        error = QStringLiteral("the import did not finish within %1 ms").arg(timeoutMs);
+        return false;
+    }
+    std::shared_ptr<TimelineItemModel> tl = currentTimeline(error);
+    if (!tl) {
+        return false;
+    }
+    result[QStringLiteral("fps")] = otioFps;
+    result[QStringLiteral("otio_clips")] = clipCount;
+    result[QStringLiteral("tracks")] = int(tl->getTracksCount());
+    result[QStringLiteral("duration")] = tl->duration();
+    return true;
+}
+
+bool AiCommands::cmdOtioExport(const QJsonObject &command, QJsonObject &result, QString &error)
+{
+    if (!currentTimeline(error)) {
+        return false;
+    }
+    QString path = command.value(QStringLiteral("path")).toString();
+    if (path.isEmpty() || !QFileInfo(path).isAbsolute()) {
+        error = QStringLiteral("path must be an absolute file path");
+        return false;
+    }
+    if (!path.endsWith(QLatin1String(".otio"), Qt::CaseInsensitive)) {
+        path += QStringLiteral(".otio");
+    }
+    const QFileInfo dir(QFileInfo(path).absolutePath());
+    if (!dir.isDir() || !dir.isWritable()) {
+        error = QStringLiteral("cannot write into %1").arg(dir.filePath());
+        return false;
+    }
+    static OtioExport *exporter = nullptr;
+    if (!exporter) {
+        exporter = new OtioExport(pCore->window());
+    }
+    // Overwrites, as project_save does. Success is a file written by this
+    // call: present, and new or newer than before.
+    const QFileInfo beforeInfo(path);
+    const QDateTime beforeTime = beforeInfo.exists() ? beforeInfo.lastModified() : QDateTime();
+    exporter->exportFile(path);
+    const QFileInfo afterInfo(path);
+    if (!afterInfo.exists() || (beforeTime.isValid() && afterInfo.lastModified() <= beforeTime && afterInfo.size() == beforeInfo.size())) {
+        error = QStringLiteral("the export did not write %1").arg(path);
+        return false;
+    }
+    result[QStringLiteral("path")] = path;
+    result[QStringLiteral("bytes")] = qint64(QFileInfo(path).size());
+    return true;
 }
 
 // ===========================================================================
@@ -5178,6 +5323,22 @@ QJsonArray AiCommands::toolSpecs()
 
     tools << toolSpec("profile_list", "Kdenlive's video profiles (id, description, size, fps, progressive), optionally only one frame rate.",
                       {{"fps", "number", "only profiles at this frame rate"}});
+
+    tools << toolSpec("otio_import",
+                      "Open an OpenTimelineIO (.otio) timeline as a new project, as File > Import does: its media go "
+                      "into the bin, its tracks, clips, transitions and markers onto the timeline, with a profile "
+                      "matching its frame rate and first video's size. Refused first, with the reason, when the file "
+                      "is not OTIO or its media are missing. Replacing the open project follows project_new's rules "
+                      "(discard_changes, autosave). Waits for the import, bounded by timeout_ms.",
+                      {{"path", "string", "absolute path to the .otio file", true},
+                       {"discard_changes", "boolean", "drop the open project's unsaved changes"},
+                       {"autosave", "string", "\"ignore\": go ahead although an unsaved project's autosave exists"},
+                       {"timeout_ms", "integer", "how long to wait for the import (default 60000)"}});
+
+    tools << toolSpec("otio_export",
+                      "Write the timeline as an OpenTimelineIO (.otio) file, as File > Export does (\".otio\" is added if "
+                      "missing; an existing file is overwritten), for interchange with other editors.",
+                      {{"path", "string", "absolute path of the file to write", true}});
 
     tools << toolSpec("bin_add",
                       "Add one or more media files to the project bin. Waits until each clip is ready "

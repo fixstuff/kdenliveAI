@@ -918,8 +918,55 @@ def phase8(c, r, shots, out, media_dir):
     r.check(P + "split_at_guides renders one file per guide section", len(outputs) >= 2 and all(Path(o).exists() for o in outputs),
             json.dumps(outputs))
 
+# ---------------------------------------------------------------------------
+# Phase 9: OpenTimelineIO
+# ---------------------------------------------------------------------------
 
-PHASES = {"1": phase1, "2": phase2, "3": phase3, "4": phase4, "5": phase5, "6": phase6, "7": phase7, "8": phase8}
+def timeline_summary(c):
+    """(position, duration, bin clip name) of every video clip, sorted."""
+    bins = {cl["id"]: cl["name"] for cl in c.call("bin_list")["clips"]}
+    clips = [cl for t in c.call("timeline_list")["tracks"] if not t["audio"] for cl in t.get("clips", [])]
+    return sorted((cl["position"], cl["duration"], bins.get(cl["bin_id"], "?")) for cl in clips)
+
+
+def phase9(c, r, shots, out, media_dir):
+    P = "P9."
+    c.call("project_new", {"width": 640, "height": 360, "fps": 25, "discard_changes": True})
+    v = video_track(c)
+    c.call("bin_add", {"paths": [str(media_dir / "clip1.mp4"), str(media_dir / "clip2.mp4")]})
+    ids = {cl["path"].rsplit("/", 1)[-1]: cl["id"] for cl in c.call("bin_list")["clips"] if cl.get("path")}
+    c.call("clip_insert", {"bin_id": ids["clip1.mp4"], "track_id": v, "position": 0})
+    a = c.call("clip_insert", {"bin_id": ids["clip2.mp4"], "track_id": v, "position": 125})["clip_id"]
+    c.call("clip_resize", {"clip_id": a, "size": 60})
+    c.call("guide_add", {"position": 50, "comment": "mark"})
+    before = timeline_summary(c)
+
+    otio = out / "p9.otio"
+    res = c.call("otio_export", {"path": str(otio)})
+    doc = json.loads(otio.read_text()) if otio.exists() else {}
+    r.check(P + "otio_export writes an OTIO timeline", doc.get("OTIO_SCHEMA", "").startswith("Timeline") and res["bytes"] > 0,
+            json.dumps(res))
+    expect_error(r, P + "otio_export needs an absolute path", lambda: c.call("otio_export", {"path": "rel.otio"}), "absolute")
+
+    c.call("project_save", {"path": str(out / "p9.kdenlive")})
+    res = c.call("otio_import", {"path": str(otio)})
+    after = timeline_summary(c)
+    r.check(P + "otio_import into a new project gives back the same cuts", after == before, json.dumps([before, after]))
+    lit = shots.at(150)
+    r.check(P + "the imported timeline plays", lit > 60, f"luma {lit:.0f}")
+    guides = [(g["position"], g["comment"]) for g in c.call("guide_list")["guides"]]
+    r.check(P + "the guide comes back too", (50, "mark") in guides, json.dumps(guides))
+
+    expect_error(r, P + "otio_import refuses a file that is not OTIO", lambda: c.call("otio_import", {"path": str(out / "p9.kdenlive"), "discard_changes": True}),
+                 "not an OpenTimelineIO")
+    broken = out / "p9_missing.otio"
+    broken.write_text(otio.read_text().replace("clip2.mp4", "nowhere.mp4"))
+    expect_error(r, P + "otio_import refuses missing media, naming it", lambda: c.call("otio_import", {"path": str(broken), "discard_changes": True}),
+                 "nowhere.mp4")
+    r.check(P + "those refusals left the project alone", timeline_summary(c) == after)
+
+
+PHASES = {"1": phase1, "2": phase2, "3": phase3, "4": phase4, "5": phase5, "6": phase6, "7": phase7, "8": phase8, "9": phase9}
 
 
 def main():

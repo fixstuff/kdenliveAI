@@ -91,6 +91,8 @@ private:
     static bool cmdProjectSettingsGet(const QJsonObject &command, QJsonObject &result, QString &error);
     static bool cmdProjectSettingsSet(const QJsonObject &command, QJsonObject &result, QString &error);
     static bool cmdProfileList(const QJsonObject &command, QJsonObject &result, QString &error);
+    static bool cmdOtioImport(const QJsonObject &command, QJsonObject &result, QString &error);
+    static bool cmdOtioExport(const QJsonObject &command, QJsonObject &result, QString &error);
 
     static bool cmdBinAdd(const QJsonObject &command, QJsonObject &result, QString &error);
     static bool cmdBinList(const QJsonObject &command, QJsonObject &result, QString &error);
