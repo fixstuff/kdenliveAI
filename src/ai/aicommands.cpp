@@ -1059,6 +1059,12 @@ bool AiCommands::execute(const QJsonObject &command, QJsonObject &result, QStrin
         {QStringLiteral("guide_list"), &AiCommands::cmdGuideList},
         {QStringLiteral("guide_edit"), &AiCommands::cmdGuideEdit},
         {QStringLiteral("guide_delete"), &AiCommands::cmdGuideDelete},
+        {QStringLiteral("clip_marker_add"), &AiCommands::cmdClipMarkerAdd},
+        {QStringLiteral("clip_marker_list"), &AiCommands::cmdClipMarkerList},
+        {QStringLiteral("clip_marker_edit"), &AiCommands::cmdClipMarkerEdit},
+        {QStringLiteral("clip_marker_delete"), &AiCommands::cmdClipMarkerDelete},
+        {QStringLiteral("clip_group"), &AiCommands::cmdClipGroup},
+        {QStringLiteral("clip_ungroup"), &AiCommands::cmdClipUngroup},
         {QStringLiteral("subtitle_add"), &AiCommands::cmdSubtitleAdd},
         {QStringLiteral("subtitle_list"), &AiCommands::cmdSubtitleList},
         {QStringLiteral("subtitle_edit"), &AiCommands::cmdSubtitleEdit},
@@ -1663,6 +1669,17 @@ bool AiCommands::cmdTimelineList(const QJsonObject &, QJsonObject &result, QStri
                 clipEntry[QStringLiteral("duration")] = timeline->getClipPlaytime(itemId);
                 clipEntry[QStringLiteral("name")] = timeline->getClipName(itemId);
                 clipEntry[QStringLiteral("speed")] = 100.0 * timeline->getClipSpeed(itemId);
+                if (timeline->isInGroup(itemId)) {
+                    QJsonArray groupedWith;
+                    QList<int> members(timeline->getGroupElements(itemId).cbegin(), timeline->getGroupElements(itemId).cend());
+                    std::sort(members.begin(), members.end());
+                    for (int member : std::as_const(members)) {
+                        if (member != itemId) {
+                            groupedWith << member;
+                        }
+                    }
+                    clipEntry[QStringLiteral("grouped_with")] = groupedWith;
+                }
                 clips << clipEntry;
             } else if (timeline->isComposition(itemId)) {
                 QJsonObject compEntry;
@@ -2900,44 +2917,16 @@ bool AiCommands::cmdCompositionDelete(const QJsonObject &command, QJsonObject &r
 }
 
 // ===========================================================================
-// guides
+// guides and clip markers
+//
+// Timeline guides and a bin clip's markers are the same model
+// (MarkerListModel): the project's guide model, or ProjectClip::markerModel().
+// One set of helpers serves both; `noun` names the thing in messages. Guide
+// positions are timeline frames; marker positions are frames in the clip's
+// source, so a marker shows wherever the clip is used.
 // ===========================================================================
 
-bool AiCommands::cmdGuideAdd(const QJsonObject &command, QJsonObject &result, QString &error)
-{
-    if (!currentDoc(error)) {
-        return false;
-    }
-    std::shared_ptr<MarkerListModel> guideModel = pCore->projectManager()->getGuideModel();
-    if (!guideModel) {
-        error = QStringLiteral("no guide model available");
-        return false;
-    }
-    int position = 0;
-    if (!resolveFrames(command, QStringLiteral("position"), QStringLiteral("position_seconds"), position, error)) {
-        return false;
-    }
-    const QString comment = command.value(QStringLiteral("comment")).toString();
-    const double fps = pCore->getCurrentFps();
-    // MarkerListModel::addMarker on an occupied position edits that guide
-    // (new comment) rather than failing, so the tool checks first: adding a
-    // guide must not silently rename one that is already there.
-    if (guideModel->hasMarker(GenTime(position, fps))) {
-        error = QStringLiteral("a guide already exists at frame %1").arg(position);
-        return false;
-    }
-    if (!guideModel->addMarker(GenTime(position, fps), comment)) {
-        error = QStringLiteral("failed to add guide");
-        return false;
-    }
-    result[QStringLiteral("position")] = position;
-    result[QStringLiteral("comment")] = comment;
-    return true;
-}
-
-// ---- guides (go after cmdGuideAdd) ----
-
-static QJsonObject guideEntry(const CommentedTime &marker, double fps)
+static QJsonObject markerEntry(const CommentedTime &marker, double fps)
 {
     QJsonObject entry;
     entry[QStringLiteral("position")] = marker.time().frames(fps);
@@ -2949,7 +2938,7 @@ static QJsonObject guideEntry(const CommentedTime &marker, double fps)
     return entry;
 }
 
-static bool guideCategoryValid(const QJsonValue &value, int &category, QString &error)
+static bool markerCategoryValid(const QJsonValue &value, int &category, QString &error)
 {
     category = value.toInt(-1);
     if (!value.isDouble() || !pCore->markerTypes.contains(category)) {
@@ -2963,51 +2952,73 @@ static bool guideCategoryValid(const QJsonValue &value, int &category, QString &
     return true;
 }
 
-bool AiCommands::cmdGuideList(const QJsonObject &, QJsonObject &result, QString &error)
+static QJsonArray markerCategories()
 {
-    if (!currentDoc(error)) {
-        return false;
-    }
-    std::shared_ptr<MarkerListModel> guideModel = pCore->projectManager()->getGuideModel();
-    if (!guideModel) {
-        error = QStringLiteral("no guide model available");
-        return false;
-    }
-    const double fps = pCore->getCurrentFps();
-    QList<CommentedTime> markers = guideModel->getAllMarkers();
-    std::sort(markers.begin(), markers.end(), [](const CommentedTime &a, const CommentedTime &b) { return a.time() < b.time(); });
-    QJsonArray guides;
-    for (const CommentedTime &marker : std::as_const(markers)) {
-        guides << guideEntry(marker, fps);
-    }
     QJsonArray categories;
     for (auto it = pCore->markerTypes.constBegin(); it != pCore->markerTypes.constEnd(); ++it) {
         categories << QJsonObject{{QStringLiteral("id"), it.key()},
                                   {QStringLiteral("name"), it.value().displayName},
                                   {QStringLiteral("color"), it.value().color.name()}};
     }
-    result[QStringLiteral("guides")] = guides;
-    result[QStringLiteral("categories")] = categories;
+    return categories;
+}
+
+bool AiCommands::markerAdd(const std::shared_ptr<MarkerListModel> &model, const QJsonObject &command, const QString &noun, int length, QJsonObject &result,
+                           QString &error)
+{
+    int position = 0;
+    if (!resolveFrames(command, QStringLiteral("position"), QStringLiteral("position_seconds"), position, error)) {
+        return false;
+    }
+    if (length > 0 && position >= length) {
+        error = QStringLiteral("frame %1 is past the end of the clip (frames 0 to %2)").arg(position).arg(length - 1);
+        return false;
+    }
+    const QString comment = command.value(QStringLiteral("comment")).toString();
+    int category = -1;
+    if (command.contains(QStringLiteral("category")) && !markerCategoryValid(command.value(QStringLiteral("category")), category, error)) {
+        return false;
+    }
+    const double fps = pCore->getCurrentFps();
+    // MarkerListModel::addMarker on an occupied position edits that marker
+    // (new comment) rather than failing, so the tool checks first: adding
+    // must not silently rename one that is already there.
+    if (model->hasMarker(GenTime(position, fps))) {
+        error = QStringLiteral("a %1 already exists at frame %2").arg(noun).arg(position);
+        return false;
+    }
+    if (!model->addMarker(GenTime(position, fps), comment, category)) {
+        error = QStringLiteral("failed to add the %1").arg(noun);
+        return false;
+    }
+    bool exists = false;
+    result = markerEntry(model->getMarker(GenTime(position, fps), &exists), fps);
     return true;
 }
 
-bool AiCommands::cmdGuideEdit(const QJsonObject &command, QJsonObject &result, QString &error)
+void AiCommands::markerList(const std::shared_ptr<MarkerListModel> &model, const QString &key, QJsonObject &result)
 {
-    if (!currentDoc(error)) {
-        return false;
+    const double fps = pCore->getCurrentFps();
+    QList<CommentedTime> markers = model->getAllMarkers();
+    std::sort(markers.begin(), markers.end(), [](const CommentedTime &a, const CommentedTime &b) { return a.time() < b.time(); });
+    QJsonArray entries;
+    for (const CommentedTime &marker : std::as_const(markers)) {
+        entries << markerEntry(marker, fps);
     }
-    std::shared_ptr<MarkerListModel> guideModel = pCore->projectManager()->getGuideModel();
-    if (!guideModel) {
-        error = QStringLiteral("no guide model available");
-        return false;
-    }
+    result[key] = entries;
+    result[QStringLiteral("categories")] = markerCategories();
+}
+
+bool AiCommands::markerEdit(const std::shared_ptr<MarkerListModel> &model, const QJsonObject &command, const QString &noun, const QString &lister, int length,
+                            QJsonObject &result, QString &error)
+{
     const double fps = pCore->getCurrentFps();
     int position = 0;
     if (!resolveFrames(command, QStringLiteral("position"), QStringLiteral("position_seconds"), position, error)) {
         return false;
     }
-    if (!guideModel->hasMarker(GenTime(position, fps))) {
-        error = QStringLiteral("no guide at frame %1 (guide_list lists them)").arg(position);
+    if (!model->hasMarker(GenTime(position, fps))) {
+        error = QStringLiteral("no %1 at frame %2 (%3 lists them)").arg(noun).arg(position).arg(lister);
         return false;
     }
     int newPosition = position;
@@ -3015,8 +3026,12 @@ bool AiCommands::cmdGuideEdit(const QJsonObject &command, QJsonObject &result, Q
         if (!resolveFrames(command, QStringLiteral("new_position"), QStringLiteral("new_position_seconds"), newPosition, error)) {
             return false;
         }
-        if (newPosition != position && guideModel->hasMarker(GenTime(newPosition, fps))) {
-            error = QStringLiteral("a guide already exists at frame %1").arg(newPosition);
+        if (length > 0 && newPosition >= length) {
+            error = QStringLiteral("frame %1 is past the end of the clip (frames 0 to %2)").arg(newPosition).arg(length - 1);
+            return false;
+        }
+        if (newPosition != position && model->hasMarker(GenTime(newPosition, fps))) {
+            error = QStringLiteral("a %1 already exists at frame %2").arg(noun).arg(newPosition);
             return false;
         }
     }
@@ -3025,38 +3040,30 @@ bool AiCommands::cmdGuideEdit(const QJsonObject &command, QJsonObject &result, Q
         comment = command.value(QStringLiteral("comment")).toString();
         if (comment.isEmpty()) {
             // MarkerListModel::editMarker reads an empty comment as "keep it".
-            error = QStringLiteral("comment cannot be empty; Kdenlive keeps a guide's comment when given none");
+            error = QStringLiteral("comment cannot be empty; Kdenlive keeps a %1's comment when given none").arg(noun);
             return false;
         }
     }
     int category = -1;
-    if (command.contains(QStringLiteral("category")) && !guideCategoryValid(command.value(QStringLiteral("category")), category, error)) {
+    if (command.contains(QStringLiteral("category")) && !markerCategoryValid(command.value(QStringLiteral("category")), category, error)) {
         return false;
     }
     if (newPosition == position && comment.isEmpty() && category == -1) {
         error = QStringLiteral("give new_position, comment or category");
         return false;
     }
-    if (!guideModel->editMarker(GenTime(position, fps), GenTime(newPosition, fps), comment, category)) {
-        error = QStringLiteral("Kdenlive refused to edit the guide at frame %1").arg(position);
+    if (!model->editMarker(GenTime(position, fps), GenTime(newPosition, fps), comment, category)) {
+        error = QStringLiteral("Kdenlive refused to edit the %1 at frame %2").arg(noun).arg(position);
         return false;
     }
     bool exists = false;
-    const CommentedTime now = guideModel->getMarker(GenTime(newPosition, fps), &exists);
-    result = guideEntry(now, fps);
+    result = markerEntry(model->getMarker(GenTime(newPosition, fps), &exists), fps);
     return true;
 }
 
-bool AiCommands::cmdGuideDelete(const QJsonObject &command, QJsonObject &result, QString &error)
+bool AiCommands::markerDelete(const std::shared_ptr<MarkerListModel> &model, const QJsonObject &command, const QString &noun, QJsonObject &result,
+                              QString &error)
 {
-    if (!currentDoc(error)) {
-        return false;
-    }
-    std::shared_ptr<MarkerListModel> guideModel = pCore->projectManager()->getGuideModel();
-    if (!guideModel) {
-        error = QStringLiteral("no guide model available");
-        return false;
-    }
     const double fps = pCore->getCurrentFps();
     const QJsonArray positions = command.value(QStringLiteral("positions")).toArray();
     if (positions.isEmpty()) {
@@ -3066,8 +3073,8 @@ bool AiCommands::cmdGuideDelete(const QJsonObject &command, QJsonObject &result,
     QList<int> frames;
     for (const QJsonValue &value : positions) {
         const int frame = value.toInt(-1);
-        if (!value.isDouble() || frame < 0 || !guideModel->hasMarker(GenTime(frame, fps))) {
-            error = QStringLiteral("no guide at frame %1; nothing was deleted").arg(value.toVariant().toString());
+        if (!value.isDouble() || frame < 0 || !model->hasMarker(GenTime(frame, fps))) {
+            error = QStringLiteral("no %1 at frame %2; nothing was deleted").arg(noun).arg(value.toVariant().toString());
             return false;
         }
         if (!frames.contains(frame)) {
@@ -3077,14 +3084,172 @@ bool AiCommands::cmdGuideDelete(const QJsonObject &command, QJsonObject &result,
     Fun undo = []() { return true; };
     Fun redo = []() { return true; };
     for (int frame : std::as_const(frames)) {
-        if (!guideModel->removeMarker(GenTime(frame, fps), undo, redo)) {
+        if (!model->removeMarker(GenTime(frame, fps), undo, redo)) {
             undo();
-            error = QStringLiteral("Kdenlive refused to delete the guide at frame %1; nothing was deleted").arg(frame);
+            error = QStringLiteral("Kdenlive refused to delete the %1 at frame %2; nothing was deleted").arg(noun).arg(frame);
             return false;
         }
     }
-    pCore->pushUndo(undo, redo, frames.size() == 1 ? QStringLiteral("Delete guide") : QStringLiteral("Delete guides"));
+    pCore->pushUndo(undo, redo, frames.size() == 1 ? QStringLiteral("Delete %1").arg(noun) : QStringLiteral("Delete %1s").arg(noun));
     result[QStringLiteral("deleted")] = int(frames.size());
+    return true;
+}
+
+std::shared_ptr<MarkerListModel> AiCommands::guideModel(QString &error)
+{
+    if (!currentDoc(error)) {
+        return nullptr;
+    }
+    std::shared_ptr<MarkerListModel> model = pCore->projectManager()->getGuideModel();
+    if (!model) {
+        error = QStringLiteral("no guide model available");
+    }
+    return model;
+}
+
+bool AiCommands::cmdGuideAdd(const QJsonObject &command, QJsonObject &result, QString &error)
+{
+    std::shared_ptr<MarkerListModel> model = guideModel(error);
+    return model && markerAdd(model, command, QStringLiteral("guide"), -1, result, error);
+}
+
+bool AiCommands::cmdGuideList(const QJsonObject &, QJsonObject &result, QString &error)
+{
+    std::shared_ptr<MarkerListModel> model = guideModel(error);
+    if (!model) {
+        return false;
+    }
+    markerList(model, QStringLiteral("guides"), result);
+    return true;
+}
+
+bool AiCommands::cmdGuideEdit(const QJsonObject &command, QJsonObject &result, QString &error)
+{
+    std::shared_ptr<MarkerListModel> model = guideModel(error);
+    return model && markerEdit(model, command, QStringLiteral("guide"), QStringLiteral("guide_list"), -1, result, error);
+}
+
+bool AiCommands::cmdGuideDelete(const QJsonObject &command, QJsonObject &result, QString &error)
+{
+    std::shared_ptr<MarkerListModel> model = guideModel(error);
+    return model && markerDelete(model, command, QStringLiteral("guide"), result, error);
+}
+
+// The bin clip a command names by bin_id, its marker model, and its length
+// in frames (markers must lie inside it).
+std::shared_ptr<MarkerListModel> AiCommands::clipMarkerModel(const QJsonObject &command, int &length, QString &error)
+{
+    std::shared_ptr<ProjectItemModel> bin = currentBin(error);
+    if (!bin) {
+        return nullptr;
+    }
+    const QString binId = command.value(QStringLiteral("bin_id")).toVariant().toString();
+    std::shared_ptr<ProjectClip> clip = binId.isEmpty() ? nullptr : bin->getClipByBinID(binId);
+    if (!clip) {
+        error = QStringLiteral("unknown bin_id (bin_list lists them)");
+        return nullptr;
+    }
+    std::shared_ptr<MarkerListModel> model = clip->markerModel();
+    if (!model) {
+        error = QStringLiteral("clip %1 has no marker model").arg(binId);
+        return nullptr;
+    }
+    length = int(clip->frameDuration());
+    return model;
+}
+
+bool AiCommands::cmdClipMarkerAdd(const QJsonObject &command, QJsonObject &result, QString &error)
+{
+    int length = 0;
+    std::shared_ptr<MarkerListModel> model = clipMarkerModel(command, length, error);
+    return model && markerAdd(model, command, QStringLiteral("marker"), length, result, error);
+}
+
+bool AiCommands::cmdClipMarkerList(const QJsonObject &command, QJsonObject &result, QString &error)
+{
+    int length = 0;
+    std::shared_ptr<MarkerListModel> model = clipMarkerModel(command, length, error);
+    if (!model) {
+        return false;
+    }
+    markerList(model, QStringLiteral("markers"), result);
+    return true;
+}
+
+bool AiCommands::cmdClipMarkerEdit(const QJsonObject &command, QJsonObject &result, QString &error)
+{
+    int length = 0;
+    std::shared_ptr<MarkerListModel> model = clipMarkerModel(command, length, error);
+    return model && markerEdit(model, command, QStringLiteral("marker"), QStringLiteral("clip_marker_list"), length, result, error);
+}
+
+bool AiCommands::cmdClipMarkerDelete(const QJsonObject &command, QJsonObject &result, QString &error)
+{
+    int length = 0;
+    std::shared_ptr<MarkerListModel> model = clipMarkerModel(command, length, error);
+    return model && markerDelete(model, command, QStringLiteral("marker"), result, error);
+}
+
+// ===========================================================================
+// groups
+// ===========================================================================
+
+bool AiCommands::cmdClipGroup(const QJsonObject &command, QJsonObject &result, QString &error)
+{
+    std::shared_ptr<TimelineItemModel> timeline = currentTimeline(error);
+    if (!timeline) {
+        return false;
+    }
+    std::unordered_set<int> ids;
+    for (const QJsonValue &value : command.value(QStringLiteral("clip_ids")).toArray()) {
+        const int id = value.toInt(-1);
+        if (!timeline->isItem(id)) {
+            error = QStringLiteral("unknown clip id %1; nothing was grouped").arg(value.toVariant().toString());
+            return false;
+        }
+        ids.insert(id);
+    }
+    if (ids.size() < 2) {
+        error = QStringLiteral("clip_ids needs at least two different clips or compositions");
+        return false;
+    }
+    const int group = timeline->requestClipsGroup(ids, true);
+    if (group < 0) {
+        error = QStringLiteral("Kdenlive refused to group them (an item on a locked track?); nothing changed");
+        return false;
+    }
+    QJsonArray members;
+    for (int id : timeline->getGroupElements(*ids.begin())) {
+        members << id;
+    }
+    result[QStringLiteral("members")] = members;
+    return true;
+}
+
+bool AiCommands::cmdClipUngroup(const QJsonObject &command, QJsonObject &result, QString &error)
+{
+    std::shared_ptr<TimelineItemModel> timeline = currentTimeline(error);
+    if (!timeline) {
+        return false;
+    }
+    const int id = command.value(QStringLiteral("clip_id")).toInt(-1);
+    if (!timeline->isItem(id)) {
+        error = QStringLiteral("unknown clip_id");
+        return false;
+    }
+    if (!timeline->isInGroup(id)) {
+        error = QStringLiteral("clip %1 is not in a group").arg(id);
+        return false;
+    }
+    QJsonArray members;
+    for (int member : timeline->getGroupElements(id)) {
+        members << member;
+    }
+    if (!timeline->requestClipUngroup(id, true)) {
+        error = QStringLiteral("Kdenlive refused to ungroup clip %1; nothing changed").arg(id);
+        return false;
+    }
+    result[QStringLiteral("ungrouped")] = members;
     return true;
 }
 
@@ -4063,7 +4228,8 @@ QJsonArray AiCommands::toolSpecs()
     tools << toolSpec("guide_add", "Add a guide (marker) on the timeline. A position that already has one is an error.",
                       {{"position", "integer", "frame position"},
                        {"position_seconds", "number", "position in seconds, instead of position"},
-                       {"comment", "string", "guide text"}});
+                       {"comment", "string", "guide text"},
+                       {"category", "integer", "a category id from guide_list (default: Kdenlive's default category)"}});
 
     tools << toolSpec("guide_list", "Every timeline guide in order: position, comment, category; and the guide categories (id, name, color).", {});
 
@@ -4079,6 +4245,40 @@ QJsonArray AiCommands::toolSpecs()
 
     tools << toolSpec("guide_delete", "Delete the guides at these frames. All or nothing, one undo step.",
                       {{"positions", "array", "frames of the guides", true, arrayOf("integer")}});
+
+    tools << toolSpec("clip_marker_add",
+                      "Add a marker to a bin clip, at a frame of the clip's source (it shows wherever the clip is "
+                      "used). A frame that already has one, or past the clip's end, is an error. One undo step.",
+                      {{"bin_id", "string", "id from bin_list", true},
+                       {"position", "integer", "frame in the clip"},
+                       {"position_seconds", "number", "instead of position"},
+                       {"comment", "string", "marker text"},
+                       {"category", "integer", "a category id from clip_marker_list"}});
+
+    tools << toolSpec("clip_marker_list", "A bin clip's markers in order (position, comment, category) and the marker categories.",
+                      {{"bin_id", "string", "id from bin_list", true}});
+
+    tools << toolSpec("clip_marker_edit", "Move, rename or recategorise one of a bin clip's markers, as guide_edit does for guides.",
+                      {{"bin_id", "string", "id from bin_list", true},
+                       {"position", "integer", "the marker's frame now"},
+                       {"position_seconds", "number", "instead of position"},
+                       {"new_position", "integer", "frame to move it to; must be free"},
+                       {"new_position_seconds", "number", "instead of new_position"},
+                       {"comment", "string", "new text"},
+                       {"category", "integer", "a category id"}});
+
+    tools << toolSpec("clip_marker_delete", "Delete a bin clip's markers at these frames. All or nothing, one undo step.",
+                      {{"bin_id", "string", "id from bin_list", true}, {"positions", "array", "frames of the markers", true, arrayOf("integer")}});
+
+    tools << toolSpec("clip_group",
+                      "Group timeline clips and compositions so they move and delete together, as Ctrl+G does. "
+                      "timeline_list then shows each member's grouped_with. One undo step.",
+                      {{"clip_ids", "array", "two or more clip/composition ids", true, arrayOf("integer")}});
+
+    tools << toolSpec("clip_ungroup",
+                      "Dissolve the group a clip belongs to (its top-level group, as Ctrl+Shift+G does). A picture "
+                      "and its sound inserted together are a group too: ungrouping that unlinks them. One undo step.",
+                      {{"clip_id", "integer", "any member of the group", true}});
 
     tools << toolSpec("subtitle_add", "Add a subtitle entry. Refused if it overlaps another on the same layer.",
                       {{"start", "integer", "start frame"},

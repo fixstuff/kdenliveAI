@@ -525,8 +525,82 @@ def phase4(c, r, shots, out, media_dir):
     t = track(c, extra)
     r.check(P + "track_delete undoes, clip and all", t is not None and len(t["clips"]) == 1, json.dumps(t)[:200])
 
+# ---------------------------------------------------------------------------
+# Phase 5: groups and clip markers
+# ---------------------------------------------------------------------------
 
-PHASES = {"1": phase1, "2": phase2, "3": phase3, "4": phase4}
+def phase5(c, r, shots, out, media_dir):
+    P = "P5."
+    c.call("project_new", {"width": 640, "height": 360, "fps": 25, "discard_changes": True})
+    v = video_track(c)
+    a = white_clip(c, v, 0, 50)
+    b = white_clip(c, v, 100, 50)
+
+    # -- groups ----------------------------------------------------------------
+    res = c.call("clip_group", {"clip_ids": [a, b]})
+    r.check(P + "clip_group", sorted(res["members"]) == sorted([a, b]), json.dumps(res))
+    r.check(P + "timeline_list shows the group", clip_pos(c, a).get("grouped_with") == [b] and clip_pos(c, b).get("grouped_with") == [a],
+            json.dumps([clip_pos(c, a), clip_pos(c, b)]))
+    c.call("clip_move", {"clip_id": a, "track_id": v, "position": 10})
+    r.check(P + "a grouped clip moves its group", clip_pos(c, a)["position"] == 10 and clip_pos(c, b)["position"] == 110)
+    c.call("undo")
+    r.check(P + "the group move undoes", clip_pos(c, a)["position"] == 0 and clip_pos(c, b)["position"] == 100)
+    res = c.call("clip_ungroup", {"clip_id": a})
+    r.check(P + "clip_ungroup", "grouped_with" not in clip_pos(c, a), json.dumps(res))
+    c.call("clip_move", {"clip_id": a, "track_id": v, "position": 10})
+    r.check(P + "ungrouped clips move alone", clip_pos(c, a)["position"] == 10 and clip_pos(c, b)["position"] == 100)
+    c.call("undo")
+    c.call("undo")
+    r.check(P + "clip_ungroup is one undo step", clip_pos(c, a).get("grouped_with") == [b])
+    expect_error(r, P + "one clip is not a group", lambda: c.call("clip_group", {"clip_ids": [a]}), "at least two")
+    expect_error(r, P + "an unknown id groups nothing", lambda: c.call("clip_group", {"clip_ids": [a, 9999]}), "nothing was grouped")
+    c.call("clip_ungroup", {"clip_id": b})
+    expect_error(r, P + "ungrouping a lone clip", lambda: c.call("clip_ungroup", {"clip_id": a}), "not in a group")
+
+    # -- clip markers ----------------------------------------------------------
+    c.call("bin_add", {"paths": [str(media_dir / "clip1.mp4")]})
+    clip1 = next(cl["id"] for cl in c.call("bin_list")["clips"] if cl.get("path", "").endswith("clip1.mp4"))
+    cats = c.call("guide_list")["categories"]
+    res = c.call("clip_marker_add", {"bin_id": clip1, "position": 10, "comment": "m1"})
+    r.check(P + "clip_marker_add", (res["position"], res["comment"]) == (10, "m1"), json.dumps(res))
+    c.call("clip_marker_add", {"bin_id": clip1, "position_seconds": 1.2, "comment": "m2", "category": cats[1]["id"]})
+    listed = c.call("clip_marker_list", {"bin_id": clip1})
+    r.check(P + "clip_marker_list", [(m["position"], m["comment"], m["category"]) for m in listed["markers"]]
+            == [(10, "m1", 0), (30, "m2", cats[1]["id"])] and listed["categories"], json.dumps(listed)[:300])
+    expect_error(r, P + "a second marker on one frame", lambda: c.call("clip_marker_add", {"bin_id": clip1, "position": 10}), "already exists")
+    expect_error(r, P + "a marker past the clip's end", lambda: c.call("clip_marker_add", {"bin_id": clip1, "position": 125}), "past the end")
+    expect_error(r, P + "unknown bin_id", lambda: c.call("clip_marker_list", {"bin_id": "nope"}), "unknown bin_id")
+    c.call("undo")
+    r.check(P + "clip_marker_add is one undo step", len(c.call("clip_marker_list", {"bin_id": clip1})["markers"]) == 1)
+    c.call("redo")
+    res = c.call("clip_marker_edit", {"bin_id": clip1, "position": 10, "new_position": 20, "comment": "moved"})
+    r.check(P + "clip_marker_edit", (res["position"], res["comment"]) == (20, "moved"), json.dumps(res))
+    expect_error(r, P + "clip_marker_edit onto another marker",
+                 lambda: c.call("clip_marker_edit", {"bin_id": clip1, "position": 20, "new_position": 30}), "already exists")
+    expect_error(r, P + "clip_marker_delete is all or nothing",
+                 lambda: c.call("clip_marker_delete", {"bin_id": clip1, "positions": [20, 21]}), "nothing was deleted")
+    c.call("clip_marker_delete", {"bin_id": clip1, "positions": [20, 30]})
+    r.check(P + "clip_marker_delete", c.call("clip_marker_list", {"bin_id": clip1})["markers"] == [])
+    c.call("undo")
+    r.check(P + "clip_marker_delete undoes", len(c.call("clip_marker_list", {"bin_id": clip1})["markers"]) == 2)
+
+    # guide_add takes a category too, and both survive save and reopen.
+    c.call("guide_add", {"position": 40, "comment": "g", "category": cats[2]["id"]})
+    c.call("clip_group", {"clip_ids": [a, b]})
+    path = str(out / "p5.kdenlive")
+    c.call("project_save", {"path": path})
+    c.call("project_open", {"path": path, "discard_changes": True})
+    clip1 = next(cl["id"] for cl in c.call("bin_list")["clips"] if cl.get("path", "").endswith("clip1.mp4"))
+    marks = [(m["position"], m["comment"]) for m in c.call("clip_marker_list", {"bin_id": clip1})["markers"]]
+    guides = [(g["position"], g["category"]) for g in c.call("guide_list")["guides"]]
+    r.check(P + "markers and a guide's category survive save and reopen",
+            marks == [(20, "moved"), (30, "m2")] and guides == [(40, cats[2]["id"])], json.dumps([marks, guides]))
+    clips = {cl["position"]: cl for t in c.call("timeline_list")["tracks"] if not t["audio"] for cl in t.get("clips", [])}
+    r.check(P + "a group survives save and reopen",
+            0 in clips and 100 in clips and clips[0].get("grouped_with") == [clips[100]["id"]], json.dumps(clips)[:300])
+
+
+PHASES = {"1": phase1, "2": phase2, "3": phase3, "4": phase4, "5": phase5}
 
 
 def main():

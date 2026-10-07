@@ -57,7 +57,7 @@ MUTANTS = {
         ("composition-delete-accepts-clips", AI,
          "        if (!timeline->isComposition(value.toInt(-1))) {", "        if (false) {"),
         ("guide-edit-occupied-unchecked", AI,
-         "        if (newPosition != position && guideModel->hasMarker(GenTime(newPosition, fps))) {", "        if (false) {"),
+         "        if (newPosition != position && model->hasMarker(GenTime(newPosition, fps))) {", "        if (false) {"),
         ("composition-keyframes-on-nothing", AI,
          "    if (!applyKeyframes(model, command, result, error)) {\n        return false;\n    }\n    result[QStringLiteral(\"composition_id\")] = compoId;",
          "    result[QStringLiteral(\"composition_id\")] = compoId;"),
@@ -86,6 +86,14 @@ MUTANTS = {
          "    if (false) {\n        error = QStringLiteral(\"track %1 is locked; unlock it first"),
         ("muted-accepted-on-video", AI,
          "    if (command.contains(QStringLiteral(\"muted\")) && !isAudio) {", "    if (false) {"),
+    ],
+    "5": [
+        ("group-not-reported", AI, "                    clipEntry[QStringLiteral(\"grouped_with\")] = groupedWith;\n", ""),
+        ("ungroup-lone-unchecked", AI, "    if (!timeline->isInGroup(id)) {", "    if (false) {"),
+        ("marker-past-end-unchecked", AI, "    if (length > 0 && position >= length) {", "    if (false) {"),
+        ("marker-category-dropped", AI, "    if (!model->addMarker(GenTime(position, fps), comment, category)) {",
+         "    if (!model->addMarker(GenTime(position, fps), comment)) {"),
+        ("group-of-one", AI, "    if (ids.size() < 2) {", "    if (ids.size() < 1) {"),
     ],
 }
 

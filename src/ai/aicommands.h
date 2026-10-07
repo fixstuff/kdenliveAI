@@ -14,6 +14,7 @@ SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
 class AssetParameterModel;
 class EffectItemModel;
 class KdenliveDoc;
+class MarkerListModel;
 class ProjectItemModel;
 class TimelineItemModel;
 
@@ -66,6 +67,17 @@ private:
     static std::shared_ptr<AssetParameterModel> compositionAt(const QJsonObject &command, int &compoId, QString &error);
     // Replace one parameter's keyframes from command's param + keyframes; shared by effects and compositions.
     static bool applyKeyframes(const std::shared_ptr<AssetParameterModel> &model, const QJsonObject &command, QJsonObject &result, QString &error);
+    // Guides and clip markers share MarkerListModel; these serve both. noun names the thing in
+    // messages; length (> 0) bounds the frame for a clip marker.
+    static std::shared_ptr<MarkerListModel> guideModel(QString &error);
+    static std::shared_ptr<MarkerListModel> clipMarkerModel(const QJsonObject &command, int &length, QString &error);
+    static bool markerAdd(const std::shared_ptr<MarkerListModel> &model, const QJsonObject &command, const QString &noun, int length, QJsonObject &result,
+                          QString &error);
+    static void markerList(const std::shared_ptr<MarkerListModel> &model, const QString &key, QJsonObject &result);
+    static bool markerEdit(const std::shared_ptr<MarkerListModel> &model, const QJsonObject &command, const QString &noun, const QString &lister, int length,
+                           QJsonObject &result, QString &error);
+    static bool markerDelete(const std::shared_ptr<MarkerListModel> &model, const QJsonObject &command, const QString &noun, QJsonObject &result,
+                             QString &error);
 
     // Per-tool handlers. Each returns true/fills result on success, or
     // returns false/fills error on failure, exactly like execute() itself —
@@ -118,6 +130,12 @@ private:
     static bool cmdGuideList(const QJsonObject &command, QJsonObject &result, QString &error);
     static bool cmdGuideEdit(const QJsonObject &command, QJsonObject &result, QString &error);
     static bool cmdGuideDelete(const QJsonObject &command, QJsonObject &result, QString &error);
+    static bool cmdClipMarkerAdd(const QJsonObject &command, QJsonObject &result, QString &error);
+    static bool cmdClipMarkerList(const QJsonObject &command, QJsonObject &result, QString &error);
+    static bool cmdClipMarkerEdit(const QJsonObject &command, QJsonObject &result, QString &error);
+    static bool cmdClipMarkerDelete(const QJsonObject &command, QJsonObject &result, QString &error);
+    static bool cmdClipGroup(const QJsonObject &command, QJsonObject &result, QString &error);
+    static bool cmdClipUngroup(const QJsonObject &command, QJsonObject &result, QString &error);
 
     static bool cmdSubtitleAdd(const QJsonObject &command, QJsonObject &result, QString &error);
     static bool cmdSubtitleList(const QJsonObject &command, QJsonObject &result, QString &error);
