@@ -169,6 +169,7 @@ private:
     static bool cmdSubtitleList(const QJsonObject &command, QJsonObject &result, QString &error);
     static bool cmdSubtitleEdit(const QJsonObject &command, QJsonObject &result, QString &error);
     static bool cmdSubtitleDelete(const QJsonObject &command, QJsonObject &result, QString &error);
+    static bool cmdSubtitlesFromSpeech(const QJsonObject &command, QJsonObject &result, QString &error);
 
     static bool cmdMonitorSeek(const QJsonObject &command, QJsonObject &result, QString &error);
     static bool cmdFrameScreenshot(const QJsonObject &command, QJsonObject &result, QString &error);

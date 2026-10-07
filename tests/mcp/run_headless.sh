@@ -35,6 +35,24 @@ fi
 rm -rf "$W"; mkdir -p "$W"/{cfg,data,cache,media,out,tmp}
 sh "$REPO/tests/mcp/make_media.sh" "$W/media" >/dev/null 2>&1 || { echo "make_media.sh failed"; exit 2; }
 printf "[startup]\nshowWelcome=false\n" > "$W/cfg/kdenliverc"
+# Speech recognition: the private data/cache dirs would hide the installed
+# speech environment and Whisper models, so link them in when they exist
+# (read only by the tests; nothing is downloaded).
+# The venv is a real folder of links (plus its pyvenv.cfg), never one link
+# to the real venv: Kdenlive can delete its venv folder recursively, and
+# through a directory link that would empty the real one.
+REALVENV="$HOME/.local/share/kdenlive/venv"
+if [ -f "$REALVENV/pyvenv.cfg" ]; then
+    mkdir -p "$W/data/kdenlive/venv"
+    cp "$REALVENV/pyvenv.cfg" "$W/data/kdenlive/venv/"
+    for d in bin lib lib64 include; do
+        [ -e "$REALVENV/$d" ] && ln -s "$REALVENV/$d" "$W/data/kdenlive/venv/$d"
+    done
+fi
+if [ -d "$HOME/.cache/whisper" ]; then
+    ln -s "$HOME/.cache/whisper" "$W/cache/whisper"
+fi
+printf "[speech]\nwhisperModel=base\n" >> "$W/cfg/kdenliverc"
 cat > "$W/inner.sh" <<IN
 #!/bin/bash
 unset WAYLAND_DISPLAY

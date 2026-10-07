@@ -247,12 +247,20 @@ read off the pixels.
    projectclip.cpp:1037). The bin clip's switch governs what later
    insertions get. Documented in MCP.md; to drop a placed clip's picture,
    delete its video part or hide the track.
-5. **Blocked, needs a decision (downloads):** speech-to-text (Whisper or Vosk
-   and a model) and the AI object mask (SAM models).
+5. **Speech-to-text: done** (Whisper was chosen, 2026-10-07). Installed:
+   Kdenlive's venv at ~/.local/share/kdenlive/venv (CPU PyTorch 2.14,
+   openai-whisper 20250625 from Kdenlive's requirements-whisper.txt; 2.1 GB
+   with triton), the base model in ~/.cache/whisper (139 MB), and
+   kdenliverc [speech] whisperModel=base. Tool: subtitles_from_speech. The
+   test runner links the venv in as a folder of links (never one directory
+   link: Kdenlive can delete its venv recursively). Still blocked, needs a
+   decision: the AI object mask (SAM2 + PyTorch + checkpoint).
 
 ## Log
 
 Newest first. One line per landed step: what, commit, test result.
+
+- 2026-10-07 speech-to-text: Whisper installed (Whisper was chosen); subtitles_from_speech. features P13 5/5 (espeak speech -> "The fish tank is full. Open the mouth slowly." placed at the range offset; uninstalled model refused), e2e 86/86, offset mutant caught; the model-check mutant is deliberately not run (it would download GBs).
 
 - 2026-10-07 fresh review of the work since "Never leave a Kdenlive prompt waiting on the MCP channel": 7 findings, all fixed. (1) Undoing an upward effect move did nothing: a Kdenlive bug in EffectStackModel::moveEffectWithUndo, fixed there. (2) bin_delete of a folder skipped the in-use and sequence checks for the clips inside it. (3) effect_analyse reported failure on an identical re-run and waited out the timeout on a failed job; now judged by the undo entry. (4) Title text containing %1 was rewritten by chained .arg(). (5) The input blocker let mouse moves through and swallowed releases; it now drops moves and lets releases end a gesture begun earlier. That one was PLAUSIBLE and is not drag-tested; P12 still passes. (6) A frame-rate change on a never-saved project hit a Kdenlive error box; it is refused now, and overwrite keeps the old copy until the conversion works. (7) render_start with in past the end. Tests added for 1, 2, 3, 4, 6 and 7; mutants caught for 1, 2 and 4. Full suites: features 315/315, e2e 86/86, recovery 55/55. mutate.py: 77 mutants, all anchors current.
 

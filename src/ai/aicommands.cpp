@@ -24,6 +24,7 @@ SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
 #include "jobs/filtertask.h"
 #include "otio/otioexport.h"
 #include "otio/otioimport.h"
+#include "pythoninterfaces/speechtotextwhisper.h"
 #include <opentimelineio/externalReference.h>
 #include "effects/effectsrepository.hpp"
 #include "effects/effectstack/model/abstracteffectitem.hpp"
@@ -67,6 +68,7 @@ SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
 #include <QProgressDialog>
 #include <QSet>
 #include <QTemporaryFile>
+#include <QTemporaryDir>
 #include <QTimer>
 #include <QUuid>
 
@@ -1652,6 +1654,7 @@ bool AiCommands::execute(const QJsonObject &command, QJsonObject &result, QStrin
         {QStringLiteral("subtitle_list"), &AiCommands::cmdSubtitleList},
         {QStringLiteral("subtitle_edit"), &AiCommands::cmdSubtitleEdit},
         {QStringLiteral("subtitle_delete"), &AiCommands::cmdSubtitleDelete},
+        {QStringLiteral("subtitles_from_speech"), &AiCommands::cmdSubtitlesFromSpeech},
         {QStringLiteral("monitor_seek"), &AiCommands::cmdMonitorSeek},
         {QStringLiteral("frame_screenshot"), &AiCommands::cmdFrameScreenshot},
         {QStringLiteral("render_presets"), &AiCommands::cmdRenderPresets},
@@ -5793,6 +5796,191 @@ bool AiCommands::cmdSubtitleDelete(const QJsonObject &command, QJsonObject &resu
 }
 
 // ===========================================================================
+// speech to text: subtitles from the timeline's speech
+//
+// What the Speech Recognition dialog does with the Whisper engine
+// (SpeechDialog::slotProcessSpeech): mix the range's audio to a WAV (video
+// tracks hidden; one audio track, or all), run Kdenlive's whispertosrt.py
+// with the speech venv's Python, and import the SRT into the subtitle
+// track at the range start (SubtitleModel::importSubtitle, one undo step).
+// The model must already be installed: Whisper would otherwise download it
+// on its own, and this channel never fetches anything unasked.
+// ===========================================================================
+
+bool AiCommands::cmdSubtitlesFromSpeech(const QJsonObject &command, QJsonObject &result, QString &error)
+{
+    std::shared_ptr<TimelineItemModel> timeline = currentTimeline(error);
+    if (!timeline) {
+        return false;
+    }
+    int in = 0;
+    int out = timeline->duration();
+    if ((command.contains(QStringLiteral("in")) || command.contains(QStringLiteral("in_seconds"))) &&
+        !resolveFrames(command, QStringLiteral("in"), QStringLiteral("in_seconds"), in, error)) {
+        return false;
+    }
+    if ((command.contains(QStringLiteral("out")) || command.contains(QStringLiteral("out_seconds"))) &&
+        !resolveFrames(command, QStringLiteral("out"), QStringLiteral("out_seconds"), out, error)) {
+        return false;
+    }
+    out = qMin(out, timeline->duration());
+    if (out <= in) {
+        error = QStringLiteral("nothing to transcribe: the range is empty (the timeline has %1 frames)").arg(timeline->duration());
+        return false;
+    }
+    int trackId = -1;
+    if (command.contains(QStringLiteral("audio_track_id"))) {
+        trackId = command.value(QStringLiteral("audio_track_id")).toInt(-1);
+        if (!timeline->isTrack(trackId) || !timeline->isAudioTrack(trackId)) {
+            error = QStringLiteral("audio_track_id must be an audio track (timeline_list)");
+            return false;
+        }
+    }
+    std::shared_ptr<SubtitleModel> subtitles = timeline->createSubtitleModel();
+    if (!subtitles || subtitles->isLocked()) {
+        error = QStringLiteral("the subtitle track is missing or locked");
+        return false;
+    }
+
+    // The engine and its model, checked before anything is rendered.
+    SpeechToTextWhisper stt;
+    const QString python = stt.venvPythonExecs().python;
+    const QString script = stt.subtitleScript();
+    if (python.isEmpty() || script.isEmpty() || !QFileInfo::exists(script)) {
+        error = QStringLiteral("speech recognition is not set up: Kdenlive's speech environment (Whisper) is not installed");
+        return false;
+    }
+    const QString model = command.value(QStringLiteral("model")).toString(KdenliveSettings::whisperModel());
+    QString modelFile;
+    QStringList known;
+    for (const QString &entry : KdenliveSettings::whisperAvailableModels()) {
+        known << entry.section(QLatin1Char('='), 0, 0);
+        if (entry.section(QLatin1Char('='), 0, 0) == model) {
+            modelFile = entry.section(QLatin1Char('='), 1);
+        }
+    }
+    if (modelFile.isEmpty()) {
+        error = QStringLiteral("unknown Whisper model \"%1\"; one of: %2").arg(model, known.join(QStringLiteral(", ")));
+        return false;
+    }
+    const QString modelPath = QDir(stt.modelFolder()).absoluteFilePath(modelFile);
+    if (!QFileInfo::exists(modelPath)) {
+        error = QStringLiteral("the Whisper model \"%1\" is not installed (%2); it is not downloaded from here").arg(model, modelPath);
+        return false;
+    }
+
+    // Mix the range's audio, exactly as the dialog does.
+    QTemporaryDir work;
+    if (!work.isValid()) {
+        error = QStringLiteral("cannot create a temporary folder");
+        return false;
+    }
+    const QString sceneList = work.filePath(QStringLiteral("speech.mlt"));
+    const QString audio = work.filePath(QStringLiteral("speech.wav"));
+    const QString srtPath = work.filePath(QStringLiteral("speech.srt"));
+    timeline->sceneList(work.path(), sceneList);
+    {
+        QReadLocker lock(&pCore->xmlMutex);
+        Mlt::Producer producer(timeline->tractor()->get_profile(), "xml", sceneList.toUtf8().constData());
+        const int tracksCount = timeline->tractor()->count();
+        std::shared_ptr<Mlt::Service> s(new Mlt::Service(producer));
+        std::shared_ptr<Mlt::Multitrack> multi;
+        for (int i = 0; i < 10; i++) {
+            s.reset(s->producer());
+            if (!s || !s->is_valid()) {
+                break;
+            }
+            if (s->type() == mlt_service_multitrack_type) {
+                auto candidate = std::make_shared<Mlt::Multitrack>(*s.get());
+                if (candidate->count() == tracksCount) {
+                    multi = candidate;
+                    break;
+                }
+            }
+        }
+        if (multi) {
+            const int trackPos = trackId > -1 ? timeline->getTrackMltIndex(trackId) : -1;
+            for (int i = 0; i < multi->count(); i++) {
+                std::shared_ptr<Mlt::Producer> tk(multi->track(i));
+                if (tk->get_int("hide") == 1 || i == 0 || (trackPos > -1 && trackPos != i)) {
+                    // video tracks, the black background, and other audio tracks
+                    tk->set("hide", 3);
+                }
+            }
+        }
+        Mlt::Consumer consumer(timeline->tractor()->get_profile(), "avformat", audio.toUtf8().constData());
+        if (!consumer.is_valid() || !producer.is_valid()) {
+            error = QStringLiteral("the audio export for speech recognition failed");
+            return false;
+        }
+        consumer.set("terminate_on_pause", 1);
+        consumer.set("properties", "WAV");
+        producer.set_in_and_out(in, out);
+        consumer.connect(producer);
+        consumer.run();
+    }
+    if (!QFileInfo::exists(audio)) {
+        error = QStringLiteral("the audio export for speech recognition wrote nothing");
+        return false;
+    }
+
+    QStringList args = {script, audio, model, QStringLiteral("ffmpeg_path=%1").arg(KdenliveSettings::ffmpegpath())};
+    if (!KdenliveSettings::whisperDevice().isEmpty()) {
+        args << QStringLiteral("device=%1").arg(KdenliveSettings::whisperDevice());
+    }
+    if (command.contains(QStringLiteral("language"))) {
+        args << QStringLiteral("language=%1").arg(command.value(QStringLiteral("language")).toString());
+    }
+    if (command.value(QStringLiteral("translate")).toBool(false)) {
+        args << QStringLiteral("task=translate");
+    }
+    // CPU has no half precision.
+    args << QStringLiteral("fp16=False");
+    if (command.value(QStringLiteral("max_chars")).toInt(0) > 0) {
+        args << QStringLiteral("max_line_width=%1").arg(command.value(QStringLiteral("max_chars")).toInt());
+        args << QStringLiteral("max_line_count=1");
+    }
+    QProcess job;
+    job.setProcessChannelMode(QProcess::MergedChannels);
+    job.start(python, args);
+    const int timeoutMs = qMax(0, command.contains(QStringLiteral("timeout_ms")) ? command.value(QStringLiteral("timeout_ms")).toInt() : 600000);
+    QElapsedTimer timer;
+    timer.start();
+    while (job.state() != QProcess::NotRunning && timer.elapsed() < timeoutMs) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 100);
+        job.waitForFinished(50);
+    }
+    if (job.state() != QProcess::NotRunning) {
+        job.kill();
+        job.waitForFinished(2000);
+        error = QStringLiteral("speech recognition did not finish within %1 ms; nothing changed").arg(timeoutMs);
+        return false;
+    }
+    const QString log = QString::fromUtf8(job.readAll());
+    if (job.exitStatus() != QProcess::NormalExit || job.exitCode() != 0 || !QFileInfo::exists(srtPath)) {
+        error = QStringLiteral("speech recognition failed; nothing changed: %1").arg(log.right(400).trimmed());
+        return false;
+    }
+    const int before = subtitles->count();
+    subtitles->importSubtitle(srtPath, in, true);
+    const double fps = pCore->getCurrentFps();
+    QJsonArray added;
+    for (const auto &item : subtitles->getAllSubtitles()) {
+        const int start = item.first.second.frames(fps);
+        if (start >= in && start < out) {
+            added << QJsonObject{{QStringLiteral("layer"), item.first.first},
+                                 {QStringLiteral("start"), start},
+                                 {QStringLiteral("end"), item.second.endTime().frames(fps)},
+                                 {QStringLiteral("text"), item.second.text()}};
+        }
+    }
+    result[QStringLiteral("model")] = model;
+    result[QStringLiteral("added")] = subtitles->count() - before;
+    result[QStringLiteral("subtitles")] = added;
+    return true;
+}
+
+// ===========================================================================
 // monitor / frames
 // ===========================================================================
 
@@ -6770,6 +6958,20 @@ QJsonArray AiCommands::toolSpecs()
 
     tools << toolSpec("subtitle_delete", "Delete subtitles, each named by {layer, start}. All or nothing, one undo step.",
                       {{"subtitles", "array", "[{layer (default 0), start | start_seconds}]", true, arrayOfObjects()}});
+
+    tools << toolSpec("subtitles_from_speech",
+                      "Transcribe the timeline's speech into subtitles, as the Speech Recognition dialog does with "
+                      "Whisper: the range's audio (all audio tracks, or one) is mixed, transcribed, and imported into the "
+                      "subtitle track as one undo step. Returns what was added. Needs Kdenlive's speech environment and "
+                      "the model already installed (nothing is downloaded from here). Runs on the CPU here: allow time.",
+                      {{"in", "integer", "first frame (default 0)"}, {"in_seconds", "number", "instead of in"},
+                       {"out", "integer", "end frame (default the end)"}, {"out_seconds", "number", "instead of out"},
+                       {"audio_track_id", "integer", "only this audio track"},
+                       {"model", "string", "a Whisper model name (default Kdenlive's setting, e.g. base)"},
+                       {"language", "string", "e.g. en (default: detected)"},
+                       {"translate", "boolean", "translate into English"},
+                       {"max_chars", "integer", "split subtitle lines at this width"},
+                       {"timeout_ms", "integer", "how long to wait (default 600000)"}});
 
     tools << toolSpec("monitor_seek", "Move the project monitor's playhead to a frame.",
                       {{"position", "integer", "frame position"}, {"position_seconds", "number", "position in seconds, instead of position"}});

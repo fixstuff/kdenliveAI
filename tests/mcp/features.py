@@ -1423,8 +1423,44 @@ def phase1b(c, r, shots, out, media_dir):
     expect_error(r, P + "mask points are [x, y]", lambda: c.call("effect_set", {"clip_id": clip, "row": 0, "params": {"spline": [[0], [5, 5], [9, 9]]}}),
                  "[x, y]")
 
+# ---------------------------------------------------------------------------
+# Phase 13: subtitles from speech (Whisper)
+# ---------------------------------------------------------------------------
 
-PHASES = {"1": phase1, "1b": phase1b, "2": phase2, "3": phase3, "3b": phase3b, "4": phase4, "5": phase5, "6": phase6, "7": phase7, "7b": phase7b, "8": phase8, "9": phase9, "10": phase10, "10fx": phase10fx, "10track": phase10track, "12": phase12}
+def phase13(c, r, shots, out, media_dir):
+    P = "P13."
+    import shutil
+    speech = out / "speech.wav"
+    if not speech.exists():
+        if not shutil.which("espeak-ng"):
+            r.ok(P + "skipped: espeak-ng is not installed (it makes the test speech)")
+            return
+        subprocess.run(["espeak-ng", "-w", str(speech), "The fish tank is full. Open the valve slowly."], check=True, timeout=30)
+    c.call("project_new", {"width": 640, "height": 360, "fps": 25, "discard_changes": True})
+    a = next(t["id"] for t in c.call("timeline_list")["tracks"] if t["audio"])
+    c.call("bin_add", {"paths": [str(speech)]})
+    bin_id = next(cl["id"] for cl in c.call("bin_list")["clips"] if cl.get("path", "").endswith("speech.wav"))
+    c.call("clip_insert", {"bin_id": bin_id, "track_id": a, "position": 250})
+    try:
+        # A range starting at 8 s: the subtitles must land at the range's
+        # offset (Whisper's own timing inside it is coarse, ~0.5 s).
+        res = c.call("subtitles_from_speech", {"model": "base", "language": "en", "in": 200, "timeout_ms": 600000})
+    except ToolError as e:
+        if "not set up" in e.text or "not installed" in e.text:
+            r.ok(P + "skipped: Whisper or its base model is not installed", e.text[:120])
+            return
+        raise
+    text = " ".join(sub["text"] for sub in res["subtitles"]).lower()
+    r.check(P + "the speech becomes subtitles", res["added"] >= 1 and "fish tank" in text and "slowly" in text, json.dumps(res)[:300])
+    starts = [sub["start"] for sub in c.call("subtitle_list")["subtitles"]]
+    r.check(P + "placed at the range's offset, near the speech (frame 250)", starts and 200 <= min(starts) <= 260, json.dumps(starts))
+    c.call("undo")
+    r.check(P + "the import is one undo step", c.call("subtitle_list")["subtitles"] == [])
+    expect_error(r, P + "an uninstalled model is refused, not downloaded", lambda: c.call("subtitles_from_speech", {"model": "large-v3"}), "not installed")
+    expect_error(r, P + "an unknown model", lambda: c.call("subtitles_from_speech", {"model": "huge"}), "unknown Whisper model")
+
+
+PHASES = {"1": phase1, "1b": phase1b, "2": phase2, "3": phase3, "3b": phase3b, "4": phase4, "5": phase5, "6": phase6, "7": phase7, "7b": phase7b, "8": phase8, "9": phase9, "10": phase10, "10fx": phase10fx, "10track": phase10track, "12": phase12, "13": phase13}
 
 
 def main():

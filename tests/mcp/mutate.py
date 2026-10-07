@@ -199,6 +199,12 @@ MUTANTS["12"] = [
     ("no-input-blocker", AI, "    const UserInputBlocker blockInput;\n", ""),
 ]
 
+MUTANTS["13"] = [
+    ("speech-offset-ignored", AI, "    subtitles->importSubtitle(srtPath, in, true);", "    subtitles->importSubtitle(srtPath, 0, true);"),
+    # Not here on purpose: removing the installed-model check would let
+    # Whisper download a multi-GB model during the test.
+]
+
 # Phases tested by tests/mcp/recovery.py (several instances, crashes) rather
 # than the features suite.
 RECOVERY_PHASES = {"11"}
