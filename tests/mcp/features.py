@@ -823,8 +823,103 @@ def phase7(c, r, shots, out, media_dir):
     seq = next(cl["id"] for cl in c.call("bin_list")["clips"] if cl["type"] == "sequence")
     expect_error(r, P + "the sequence is not deleted", lambda: c.call("bin_delete", {"bin_ids": [seq]}), "sequence")
 
+# ---------------------------------------------------------------------------
+# Phase 8: project settings and render options
+# ---------------------------------------------------------------------------
 
-PHASES = {"1": phase1, "2": phase2, "3": phase3, "4": phase4, "5": phase5, "6": phase6, "7": phase7}
+def wait_render(c, job, timeout=180):
+    deadline = time.time() + timeout
+    status = {}
+    while time.time() < deadline:
+        status = c.call("render_status", {"job": job})
+        if status.get("done"):
+            return status
+        time.sleep(1)
+    return status
+
+
+def probe(path, entries):
+    out = subprocess.run(["ffprobe", "-v", "error", "-show_entries", entries, "-of", "json", str(path)],
+                         capture_output=True, text=True, timeout=30, check=True).stdout
+    return json.loads(out)
+
+
+def phase8(c, r, shots, out, media_dir):
+    P = "P8."
+    c.call("project_new", {"width": 640, "height": 360, "fps": 25, "discard_changes": True})
+    v = video_track(c)
+    c.call("bin_add", {"paths": [str(media_dir / "clip1.mp4")]})
+    clip1 = next(cl["id"] for cl in c.call("bin_list")["clips"] if cl.get("path", "").endswith("clip1.mp4"))
+    c.call("clip_insert", {"bin_id": clip1, "track_id": v, "position": 0})
+
+    got = c.call("project_settings_get")
+    r.check(P + "project_settings_get", got["profile"]["width"] == 640 and got["profile"]["fps"] == 25 and "proxy" in got,
+            json.dumps(got)[:300])
+
+    # -- metadata reaches the rendered file ------------------------------------
+    res = c.call("project_settings_set", {"metadata": {"title": "Scan on the Line", "author": "kdenliveAI"}})
+    r.check(P + "metadata set", res["metadata"].get("title") == "Scan on the Line" and res["metadata"].get("author") == "kdenliveAI",
+            json.dumps(res["metadata"]))
+    path = out / "p8_meta.mp4"
+    job = c.call("render_start", {"output_path": str(path), "preset": "MP4-H264/AAC", "in": 0, "out": 24})["job"]
+    st = wait_render(c, job)
+    tags = probe(path, "format_tags").get("format", {}).get("tags", {}) if st.get("success") else {}
+    r.check(P + "the title is written into the render", tags.get("title") == "Scan on the Line", json.dumps(tags))
+    c.call("project_settings_set", {"metadata": {"author": None}})
+    r.check(P + "null removes a metadata entry", "author" not in c.call("project_settings_get")["metadata"])
+    expect_error(r, P + "a bad metadata name", lambda: c.call("project_settings_set", {"metadata": {"Bad Name": "x"}}), "lower-case")
+
+    # -- proxy settings ----------------------------------------------------------
+    c.call("project_settings_set", {"proxy": {"enabled": True, "auto": False, "min_size": 720}})
+    px = c.call("project_settings_get")["proxy"]
+    r.check(P + "proxy settings", px["enabled"] is True and px["auto"] is False and px["min_size"] == 720, json.dumps(px))
+    expect_error(r, P + "an unknown proxy setting", lambda: c.call("project_settings_set", {"proxy": {"size": 3}}), "not a setting")
+
+    # -- profile: same fps changes the frame; another fps is refused -------------
+    profiles = c.call("profile_list", {"fps": 25})["profiles"]
+    hd = next((p for p in profiles if p["width"] == 1280 and p["height"] == 720), None)
+    if hd is None:
+        r.bad(P + "profile_list has a 1280x720 25 fps profile", json.dumps(profiles)[:300])
+    else:
+        c.call("project_settings_set", {"profile": hd["id"]})
+        pf = c.call("project_settings_get")["profile"]
+        r.check(P + "profile changed (same fps)", (pf["width"], pf["height"]) == (1280, 720), json.dumps(pf))
+        shot = c.call("frame_screenshot", {"position": 10})
+        png = out / "p8_hd.png"
+        png.write_bytes(base64.b64decode(shot["_image_base64"]))
+        dims = probe(png, "stream=width,height")["streams"][0]
+        r.check(P + "frames now render at 1280x720", (dims["width"], dims["height"]) == (1280, 720), json.dumps(dims))
+        corner = luma(png, "iw/4:ih/4:iw*3/4:ih*3/4")
+        render_hd = out / "p8_hd.mp4"
+        job = c.call("render_start", {"output_path": str(render_hd), "in": 0, "out": 12})["job"]
+        st = wait_render(c, job)
+        rdims = probe(render_hd, "stream=width,height")["streams"][0] if st.get("success") else {}
+        r.check(P + "the 640x360 clip still fills the 1280x720 frame", corner > 30, f"bottom-right luma {corner:.0f}")
+        r.check(P + "and renders at 1280x720", (rdims.get("width"), rdims.get("height")) == (1280, 720), json.dumps(rdims))
+    p30 = next((p for p in c.call("profile_list", {"fps": 30})["profiles"]), None)
+    if p30:
+        expect_error(r, P + "a frame-rate change is refused", lambda: c.call("project_settings_set", {"profile": p30["id"]}), "frame rate")
+    expect_error(r, P + "an unknown profile", lambda: c.call("project_settings_set", {"profile": "no_such_profile"}), "unknown profile")
+
+    # -- render options -------------------------------------------------------------
+    small = out / "p8_small.mp4"
+    job = c.call("render_start", {"output_path": str(small), "in": 0, "out": 24, "params": {"s": "320x180"}})["job"]
+    st = wait_render(c, job)
+    dims = probe(small, "stream=width,height")["streams"][0] if st.get("success") else {}
+    r.check(P + "params override the preset (s=320x180)", (dims.get("width"), dims.get("height")) == (320, 180), json.dumps(dims))
+    expect_error(r, P + "a param with spaces is refused",
+                 lambda: c.call("render_start", {"output_path": str(out / "x.mp4"), "params": {"s": "320 x 180"}}), "params")
+    c.call("guide_add", {"position": 25, "comment": "one"})
+    c.call("guide_add", {"position": 75, "comment": "two"})
+    res = c.call("render_start", {"output_path": str(out / "p8_split.mp4"), "split_at_guides": True})
+    outputs = res.get("outputs", [])
+    for j in res.get("job_ids", []):
+        wait_render(c, j)
+    r.check(P + "split_at_guides renders one file per guide section", len(outputs) >= 2 and all(Path(o).exists() for o in outputs),
+            json.dumps(outputs))
+
+
+PHASES = {"1": phase1, "2": phase2, "3": phase3, "4": phase4, "5": phase5, "6": phase6, "7": phase7, "8": phase8}
 
 
 def main():

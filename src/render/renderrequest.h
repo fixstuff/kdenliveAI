@@ -36,6 +36,8 @@ public:
     void setPresetParams(const RenderPresetParams &params);
     /** @brief Load render params from a profile name */
     void loadPresetParams(const QString &profileName);
+    /** @brief Override some of the loaded preset's consumer parameters (key -> value) */
+    void overridePresetParams(const QMap<QString, QString> &params);
     void setDelayedRendering(bool enabled);
     void setProxyRendering(bool enabled);
     void setEmbedSubtitles(bool enabled);

@@ -88,6 +88,9 @@ private:
     static bool cmdProjectOpen(const QJsonObject &command, QJsonObject &result, QString &error);
     static bool cmdProjectSave(const QJsonObject &command, QJsonObject &result, QString &error);
     static bool cmdProjectInfo(const QJsonObject &command, QJsonObject &result, QString &error);
+    static bool cmdProjectSettingsGet(const QJsonObject &command, QJsonObject &result, QString &error);
+    static bool cmdProjectSettingsSet(const QJsonObject &command, QJsonObject &result, QString &error);
+    static bool cmdProfileList(const QJsonObject &command, QJsonObject &result, QString &error);
 
     static bool cmdBinAdd(const QJsonObject &command, QJsonObject &result, QString &error);
     static bool cmdBinList(const QJsonObject &command, QJsonObject &result, QString &error);

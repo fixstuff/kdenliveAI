@@ -116,6 +116,15 @@ MUTANTS = {
          "                if (!QFileInfo::exists(clip->getProducerProperty(QStringLiteral(\"kdenlive:proxy\")))) {"),
         ("delete-without-idle-wait", AI, "    if (!waitClipsIdle(affected, 15000)) {", "    if (affected.isEmpty() && affected.size() > 0) {"),
     ],
+    "8": [
+        ("metadata-not-exported", AI, "        request.overridePresetParams(pCore->currentDoc()->metadata());\n", ""),
+        ("render-overrides-ignored", AI, "    request.overridePresetParams(overrides);\n", ""),
+        ("fps-change-allowed", AI, "        if (!qFuzzyCompare(oldFps, newFps)) {", "        if (false) {"),
+        ("split-at-guides-ignored", AI,
+         "        request.setGuideParams(pCore->projectManager()->getGuideModel(), true, command.value(QStringLiteral(\"guide_category\")).toInt(-1));\n", ""),
+        ("proxy-setting-misnamed", AI, "{QStringLiteral(\"enabled\"), QStringLiteral(\"enableproxy\")},",
+         "{QStringLiteral(\"enabled\"), QStringLiteral(\"enable_proxy\")},"),
+    ],
 }
 
 

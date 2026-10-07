@@ -82,6 +82,13 @@ void RenderRequest::loadPresetParams(const QString &profileName)
     }
 }
 
+void RenderRequest::overridePresetParams(const QMap<QString, QString> &params)
+{
+    for (auto it = params.constBegin(); it != params.constEnd(); ++it) {
+        m_presetParams.insert(it.key(), it.value());
+    }
+}
+
 void RenderRequest::setDelayedRendering(bool enabled)
 {
     m_delayedRendering = enabled;

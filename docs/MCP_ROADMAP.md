@@ -45,7 +45,7 @@ Status: `todo` · `doing` · `done <commit>`.
 | 5 | Groups (group/ungroup) and clip markers | done (see Log) |
 | 6 | Titles: alignment, layout, multiple lines and styles | done (see Log) |
 | 7 | Bin: folders, delete, rename, clip properties, proxies | done (see Log) |
-| 8 | Project settings after creation; render options (range, custom params) | todo |
+| 8 | Project settings after creation; render options (range, custom params) | done (see Log) |
 | 9 | `otio_import` (OpenTimelineIO interchange, the external render path) | todo |
 | 10 | Audio mixer (track volume/pan), multicam, speech-to-text, object tracking and masks: each assessed, built if feasible headless | todo |
 | 11 | Kdenlive's own startup prompts (crash splash, autosave recovery) answerable unattended | todo |
@@ -157,9 +157,25 @@ read off the pixels.
   over MCP (seen, not chased): the bin clip reloads, but the timeline clip
   kept its picture in the test. Untested in the GUI.
 
+## Phase 8 notes
+
+- `project_settings_set` changes metadata, proxy settings and the profile at the
+  same frame rate. A frame-rate change is refused: the dialog saves and
+  reloads the project for it (`ProjectManager::saveWithUpdatedProfile`),
+  which needs a file and a reload path not built yet. **Open.**
+- Untested line: after a profile change it calls `slotResetProfiles` (reload
+  all producers), as the dialog does. A mutant without it survived every
+  check tried (frame size, a smaller clip filling the bigger frame, render
+  size), so the effect is not observable here. Kept for parity, not proven.
+- Render metadata goes in through the dialog's "Export metadata" path
+  (`render_start` `export_metadata`, on by default). A title with spaces
+  arrives intact in the file.
+
 ## Log
 
 Newest first. One line per landed step: what, commit, test result.
+
+- 2026-10-07 phase 8: project_settings_get/_set, profile_list; render_start params/two_pass/embed_subtitles/audio_file_per_track/split_at_guides/export_metadata (+ RenderRequest::overridePresetParams). features P8 16/16 (full suite before the extra checks: 222/222), e2e 86/86, mutants 5/5 (one dropped as unobservable, see notes).
 
 - 2026-10-07 phase 7: bin_folder_add/_rename/_move/_delete, bin_clip_info, bin_clip_set (Clip Properties panel changes incl. video/audio on-off), bin_proxy; bin_list gives folders. Two Kdenlive bugs found (description lost on reload: fixed in clipcontroller.cpp; delete-while-loading deadlock: avoided in bin_delete, engine fix open). features 208/208, e2e 86/86, mutants 7/7 (the idle-wait mutant hangs Kdenlive, as the gdb trace showed).
 

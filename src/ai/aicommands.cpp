@@ -1383,6 +1383,9 @@ bool AiCommands::execute(const QJsonObject &command, QJsonObject &result, QStrin
         {QStringLiteral("project_open"), &AiCommands::cmdProjectOpen},
         {QStringLiteral("project_save"), &AiCommands::cmdProjectSave},
         {QStringLiteral("project_info"), &AiCommands::cmdProjectInfo},
+        {QStringLiteral("project_settings_get"), &AiCommands::cmdProjectSettingsGet},
+        {QStringLiteral("project_settings_set"), &AiCommands::cmdProjectSettingsSet},
+        {QStringLiteral("profile_list"), &AiCommands::cmdProfileList},
         {QStringLiteral("bin_add"), &AiCommands::cmdBinAdd},
         {QStringLiteral("bin_list"), &AiCommands::cmdBinList},
         {QStringLiteral("bin_folder_add"), &AiCommands::cmdBinFolderAdd},
@@ -3841,6 +3844,179 @@ bool AiCommands::cmdCompositionDelete(const QJsonObject &command, QJsonObject &r
 }
 
 // ===========================================================================
+// project settings
+//
+// What Kdenlive's Project Settings dialog changes (MainWindow::
+// slotEditProjectSettings), through the same document calls. Like that
+// dialog, these are not undo steps; the project is marked modified.
+// ===========================================================================
+
+// Metadata keys are stored as "meta.attr.<name>.markup" (ProjectSettings);
+// the tools use the bare name.
+static QString metadataKey(const QString &name)
+{
+    return QStringLiteral("meta.attr.%1.markup").arg(name);
+}
+
+bool AiCommands::cmdProjectSettingsGet(const QJsonObject &, QJsonObject &result, QString &error)
+{
+    KdenliveDoc *doc = currentDoc(error);
+    if (!doc) {
+        return false;
+    }
+    std::unique_ptr<ProfileModel> &profile = pCore->getCurrentProfile();
+    result[QStringLiteral("profile")] = QJsonObject{{QStringLiteral("id"), profile->path()},
+                                                    {QStringLiteral("description"), profile->description()},
+                                                    {QStringLiteral("width"), profile->width()},
+                                                    {QStringLiteral("height"), profile->height()},
+                                                    {QStringLiteral("fps"), profile->fps()},
+                                                    {QStringLiteral("progressive"), profile->progressive()}};
+    QJsonObject meta;
+    const QMap<QString, QString> metadata = doc->metadata();
+    for (auto it = metadata.constBegin(); it != metadata.constEnd(); ++it) {
+        QString name = it.key();
+        if (name.startsWith(QLatin1String("meta.attr.")) && name.endsWith(QLatin1String(".markup"))) {
+            name = name.mid(10, name.size() - 10 - 7);
+        }
+        meta[name] = it.value();
+    }
+    result[QStringLiteral("metadata")] = meta;
+    result[QStringLiteral("proxy")] = QJsonObject{
+        {QStringLiteral("enabled"), doc->getDocumentProperty(QStringLiteral("enableproxy")).toInt() == 1},
+        {QStringLiteral("auto"), doc->getDocumentProperty(QStringLiteral("generateproxy")).toInt() == 1},
+        {QStringLiteral("min_size"), doc->getDocumentProperty(QStringLiteral("proxyminsize")).toInt()},
+        {QStringLiteral("auto_images"), doc->getDocumentProperty(QStringLiteral("generateimageproxy")).toInt() == 1},
+        {QStringLiteral("image_min_size"), doc->getDocumentProperty(QStringLiteral("proxyimageminsize")).toInt()},
+        {QStringLiteral("extension"), doc->getDocumentProperty(QStringLiteral("proxyextension"))},
+        {QStringLiteral("params"), doc->getDocumentProperty(QStringLiteral("proxyparams"))}};
+    result[QStringLiteral("audio_channels")] = doc->getDocumentProperty(QStringLiteral("audioChannels"), QStringLiteral("2")).toInt();
+    result[QStringLiteral("project_folder")] = doc->projectTempFolder();
+    return true;
+}
+
+bool AiCommands::cmdProjectSettingsSet(const QJsonObject &command, QJsonObject &result, QString &error)
+{
+    KdenliveDoc *doc = currentDoc(error);
+    if (!doc) {
+        return false;
+    }
+    // Everything is checked before anything is written.
+    QMap<QString, QString> metadata = doc->metadata();
+    const QJsonObject meta = command.value(QStringLiteral("metadata")).toObject();
+    for (auto it = meta.constBegin(); it != meta.constEnd(); ++it) {
+        static const QRegularExpression nameRe(QStringLiteral("^[a-z][a-z0-9_]*$"));
+        if (!nameRe.match(it.key()).hasMatch()) {
+            error = QStringLiteral("metadata name \"%1\" must be lower-case letters, digits and _ (e.g. title, author, copyright)").arg(it.key());
+            return false;
+        }
+        if (it.value().isNull()) {
+            metadata.remove(metadataKey(it.key()));
+        } else if (it.value().isString()) {
+            metadata.insert(metadataKey(it.key()), it.value().toString());
+        } else {
+            error = QStringLiteral("metadata %1 takes a string, or null to remove it").arg(it.key());
+            return false;
+        }
+    }
+    QMap<QString, QString> docProps;
+    const QJsonObject proxy = command.value(QStringLiteral("proxy")).toObject();
+    const QList<std::pair<QString, QString>> boolProps = {{QStringLiteral("enabled"), QStringLiteral("enableproxy")},
+                                                          {QStringLiteral("auto"), QStringLiteral("generateproxy")},
+                                                          {QStringLiteral("auto_images"), QStringLiteral("generateimageproxy")}};
+    const QList<std::pair<QString, QString>> intProps = {{QStringLiteral("min_size"), QStringLiteral("proxyminsize")},
+                                                         {QStringLiteral("image_min_size"), QStringLiteral("proxyimageminsize")}};
+    for (auto it = proxy.constBegin(); it != proxy.constEnd(); ++it) {
+        bool known = false;
+        for (const auto &p : boolProps) {
+            if (p.first == it.key()) {
+                if (!it.value().isBool()) {
+                    error = QStringLiteral("proxy.%1 takes true or false").arg(it.key());
+                    return false;
+                }
+                docProps.insert(p.second, it.value().toBool() ? QStringLiteral("1") : QStringLiteral("0"));
+                known = true;
+            }
+        }
+        for (const auto &p : intProps) {
+            if (p.first == it.key()) {
+                if (!it.value().isDouble() || it.value().toInt() < 0) {
+                    error = QStringLiteral("proxy.%1 takes a whole number of pixels").arg(it.key());
+                    return false;
+                }
+                docProps.insert(p.second, QString::number(it.value().toInt()));
+                known = true;
+            }
+        }
+        if (!known) {
+            error = QStringLiteral("proxy.%1 is not a setting here; these are enabled, auto, min_size, auto_images, image_min_size").arg(it.key());
+            return false;
+        }
+    }
+    QString newProfile;
+    if (command.contains(QStringLiteral("profile"))) {
+        newProfile = command.value(QStringLiteral("profile")).toString();
+        if (!ProfileRepository::get()->profileExists(newProfile)) {
+            error = QStringLiteral("unknown profile id \"%1\"").arg(newProfile);
+            return false;
+        }
+        const double oldFps = pCore->getCurrentProfile()->fps();
+        const double newFps = ProfileRepository::get()->getProfile(newProfile)->fps();
+        if (!qFuzzyCompare(oldFps, newFps)) {
+            // The dialog saves the project with the new profile and reloads
+            // it (ProjectManager::saveWithUpdatedProfile), which asks where
+            // to save. Not offered here yet.
+            error = QStringLiteral("changing the frame rate (%1 to %2 fps) means saving and reloading the project; not offered yet. Nothing changed.")
+                        .arg(oldFps)
+                        .arg(newFps);
+            return false;
+        }
+    }
+    if (meta.isEmpty() && docProps.isEmpty() && newProfile.isEmpty()) {
+        error = QStringLiteral("give metadata, proxy or profile");
+        return false;
+    }
+
+    if (!meta.isEmpty() && metadata != doc->metadata()) {
+        doc->setMetadata(metadata);
+    }
+    for (auto it = docProps.constBegin(); it != docProps.constEnd(); ++it) {
+        doc->setDocumentProperty(it.key(), it.value());
+    }
+    if (docProps.contains(QStringLiteral("enableproxy"))) {
+        // As the dialog does after a change of enableproxy.
+        pCore->bin()->refreshProxySettings();
+    }
+    if (!newProfile.isEmpty() && newProfile != pCore->getCurrentProfile()->path()) {
+        const bool darChanged = !qFuzzyCompare(pCore->getCurrentProfile()->dar(), ProfileRepository::get()->getProfile(newProfile)->dar());
+        pCore->setCurrentProfile(newProfile);
+        pCore->projectManager()->slotResetProfiles(darChanged);
+    }
+    doc->setModified(true);
+    return cmdProjectSettingsGet(QJsonObject(), result, error);
+}
+
+bool AiCommands::cmdProfileList(const QJsonObject &command, QJsonObject &result, QString &)
+{
+    const bool filter = command.value(QStringLiteral("fps")).isDouble();
+    const double fps = command.value(QStringLiteral("fps")).toDouble();
+    QJsonArray profiles;
+    for (const auto &entry : ProfileRepository::get()->getAllProfiles()) {
+        std::unique_ptr<ProfileModel> &profile = ProfileRepository::get()->getProfile(entry.second);
+        if (filter && std::fabs(profile->fps() - fps) > 0.005) {
+            continue;
+        }
+        profiles << QJsonObject{{QStringLiteral("id"), entry.second},
+                                {QStringLiteral("description"), entry.first},
+                                {QStringLiteral("width"), profile->width()},
+                                {QStringLiteral("height"), profile->height()},
+                                {QStringLiteral("fps"), profile->fps()},
+                                {QStringLiteral("progressive"), profile->progressive()}};
+    }
+    result[QStringLiteral("profiles")] = profiles;
+    return true;
+}
+
+// ===========================================================================
 // guides and clip markers
 //
 // Timeline guides and a bin clip's markers are the same model
@@ -4588,15 +4764,47 @@ bool AiCommands::cmdRenderStart(const QJsonObject &command, QJsonObject &result,
         return false;
     }
 
+    // Consumer parameters to override on top of the preset, as the render
+    // dialog's custom parameters do: plain key=value pairs for melt.
+    QMap<QString, QString> overrides;
+    const QJsonObject params = command.value(QStringLiteral("params")).toObject();
+    static const QRegularExpression keyRe(QStringLiteral("^[A-Za-z0-9_.:-]+$"));
+    for (auto it = params.constBegin(); it != params.constEnd(); ++it) {
+        const QString value = it.value().isDouble() ? QString::number(it.value().toDouble(), 'g', 12) : it.value().toString();
+        if (!keyRe.match(it.key()).hasMatch() || value.isEmpty() || value.contains(QRegularExpression(QStringLiteral("\\s")))) {
+            error = QStringLiteral("params: \"%1\" must be a consumer parameter name with a value that has no spaces").arg(it.key());
+            return false;
+        }
+        overrides.insert(it.key(), value);
+    }
+    for (const QString &flag : {QStringLiteral("two_pass"), QStringLiteral("embed_subtitles"), QStringLiteral("audio_file_per_track"),
+                                QStringLiteral("split_at_guides"), QStringLiteral("export_metadata")}) {
+        if (command.contains(flag) && !command.value(flag).isBool()) {
+            error = QStringLiteral("%1 takes true or false").arg(flag);
+            return false;
+        }
+    }
+
     RenderRequest request;
     request.setOutputFile(outputPath);
     request.loadPresetParams(preset);
+    // Project metadata (title, author...), as the render dialog's "Export
+    // metadata" box adds it (RenderWidget::prepareRendering).
+    if (command.value(QStringLiteral("export_metadata")).toBool(true)) {
+        request.overridePresetParams(pCore->currentDoc()->metadata());
+    }
+    request.overridePresetParams(overrides);
     request.setDelayedRendering(false);
     request.setProxyRendering(false);
-    request.setEmbedSubtitles(false);
-    request.setTwoPass(false);
-    request.setAudioFilePerTrack(false);
+    request.setEmbedSubtitles(command.value(QStringLiteral("embed_subtitles")).toBool(false));
+    request.setTwoPass(command.value(QStringLiteral("two_pass")).toBool(false));
+    request.setAudioFilePerTrack(command.value(QStringLiteral("audio_file_per_track")).toBool(false));
     request.setOverlayData(QString());
+    if (command.value(QStringLiteral("split_at_guides")).toBool(false)) {
+        // One file per section between guides, as the render dialog's
+        // "Guide Multi-Export" does; guide_category narrows the guides.
+        request.setGuideParams(pCore->projectManager()->getGuideModel(), true, command.value(QStringLiteral("guide_category")).toInt(-1));
+    }
 
     int in = -1;
     int out = -1;
@@ -4686,6 +4894,11 @@ bool AiCommands::cmdRenderStart(const QJsonObject &command, QJsonObject &result,
     result[QStringLiteral("job")] = jobIds.first();
     result[QStringLiteral("job_ids")] = jobIds;
     result[QStringLiteral("output")] = jobs.front().outputFile;
+    QJsonArray outputs;
+    for (const RenderRequest::RenderJob &job : jobs) {
+        outputs << job.outputFile;
+    }
+    result[QStringLiteral("outputs")] = outputs;
     return true;
 }
 
@@ -4947,6 +5160,24 @@ QJsonArray AiCommands::toolSpecs()
                       {{"path", "string", "path to save to; creates or overwrites"}});
 
     tools << toolSpec("project_info", "The open project's url, fps, resolution, duration (frames) and modified flag.", {});
+
+    tools << toolSpec("project_settings_get",
+                      "The open project's settings: profile (id, size, fps), metadata (title, author, ... written into "
+                      "renders), proxy settings, audio channels, project folder.",
+                      {});
+
+    tools << toolSpec("project_settings_set",
+                      "Change project settings as the Project Settings dialog does (not undo steps there either; the "
+                      "project is marked modified). metadata: name -> text, null removes it. proxy: enabled, auto, "
+                      "min_size, auto_images, image_min_size. profile: a profile id from profile_list with the same "
+                      "frame rate (a frame-rate change would save and reload the project, and is refused). Everything is "
+                      "checked first.",
+                      {{"metadata", "object", "e.g. {\"title\": ..., \"author\": ..., \"copyright\": ...}", false, objectSchema()},
+                       {"proxy", "object", "proxy settings to change", false, objectSchema()},
+                       {"profile", "string", "a profile id"}});
+
+    tools << toolSpec("profile_list", "Kdenlive's video profiles (id, description, size, fps, progressive), optionally only one frame rate.",
+                      {{"fps", "number", "only profiles at this frame rate"}});
 
     tools << toolSpec("bin_add",
                       "Add one or more media files to the project bin. Waits until each clip is ready "
@@ -5322,8 +5553,18 @@ QJsonArray AiCommands::toolSpecs()
 
     tools << toolSpec("render_presets", "Available render preset names.", {});
 
-    tools << toolSpec("render_start", "Start a render job (runs kdenlive_render as a subprocess). Returns a job id to poll with render_status.",
+    tools << toolSpec("render_start",
+                      "Start a render job (runs kdenlive_render as a subprocess). Returns a job id to poll with "
+                      "render_status; with split_at_guides, one job and output per section between guides (job_ids, "
+                      "outputs).",
                       {{"output_path", "string", "file to render to", true},
+                       {"params", "object", "consumer parameters over the preset, e.g. {\"s\": \"1280x720\", \"crf\": 20}", false, objectSchema()},
+                       {"two_pass", "boolean", "two-pass encoding (presets that support it)"},
+                       {"embed_subtitles", "boolean", "put the subtitle track into the file as a subtitle stream"},
+                       {"audio_file_per_track", "boolean", "also write one audio file per audio track"},
+                       {"split_at_guides", "boolean", "one file per section between guides"},
+                       {"export_metadata", "boolean", "write the project metadata (project_settings_set) into the file; default true"},
+                       {"guide_category", "integer", "with split_at_guides: only guides of this category"},
                        {"preset", "string", "a name from render_presets; default \"MP4-H264/AAC\""},
                        {"in", "integer", "in point, frames; project start if omitted"},
                        {"in_seconds", "number", "in point in seconds, instead of in"},
