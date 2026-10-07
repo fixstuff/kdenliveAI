@@ -1,0 +1,114 @@
+# MCP roadmap: everything an editor does, over MCP
+
+The goal: "do all of it". Every editing operation a person
+does in Kdenlive can be done through the built-in MCP server, with nothing
+left that needs a click. This file is the resume point. **Read it first, update
+it as each step lands, and commit it with the code.**
+
+The v1 server (38 tools) builds a straightforward edit: projects, bin import,
+insert/move/cut/trim/delete, fixed-value effects, fades and volume,
+transitions, guides, subtitles, frame grabs, render, undo. The gaps below are
+in the order they are being done.
+
+## How each phase is done (the definition of done)
+
+1. Code in `src/ai/aicommands.cpp`. Every edit goes through
+   Kdenlive's own model calls and lands on the undo stack. A failure returns
+   the reason and changes nothing. Engine changes (`src/timeline2/model/`,
+   `src/bin/`) only when no public call exists. Record why.
+2. The tool's schema goes in `toolSpecs()`. Its row goes in the table in
+   `docs/MCP.md`.
+3. Tests go in `tests/mcp/features.py` (one section per phase), run headless by
+   `SUITE=features tests/mcp/run_headless.sh WORKDIR`. The e2e suite
+   (`tests/mcp/run_headless.sh WORKDIR`) must stay green: 86/86.
+4. Mutation proof: add the phase's mutants to `tests/mcp/mutate.py` and run
+   `tests/mcp/mutate.py SCRATCH PHASE`. It builds each mutant into a scratch
+   prefix, never the real install, runs the suite, restores the source
+   exactly, and reinstalls the real build. Every mutant must be CAUGHT.
+   Do not build or edit `src/` while it runs: it shares the build tree.
+5. Commit per phase. Push only when a push has been decided.
+
+Build: `nice -n 19 ninja -C build -j4 && ninja -C build install`.
+
+## Phases
+
+Status: `todo` · `doing` · `done <commit>`.
+
+| # | Phase | Status |
+|---|---|---|
+| 1 | Keyframes, and reading/editing an effect after it is added | done (see Log) |
+| 2 | Changing what is already placed: compositions (params, keyframes, move, resize, delete), subtitles (edit, delete), guides (list, move, rename, delete), effect enable/disable and reorder | todo |
+| 3 | Clip speed and reverse | todo |
+| 4 | Tracks: delete, mute, hide, lock, rename; report mute | todo |
+| 5 | Groups (group/ungroup) and clip markers | todo |
+| 6 | Titles: alignment, layout, multiple lines and styles | todo |
+| 7 | Bin: folders, delete, rename, clip properties, proxies | todo |
+| 8 | Project settings after creation; render options (range, custom params) | todo |
+| 9 | `otio_import` (OpenTimelineIO interchange, the external render path) | todo |
+| 10 | Audio mixer (track volume/pan), multicam, speech-to-text, object tracking and masks: each assessed, built if feasible headless | todo |
+| 11 | Kdenlive's own startup prompts (crash splash, autosave recovery) answerable unattended | todo |
+| 12 | F5: unattended state scoped so a person's own File > Open is never auto-cancelled | todo |
+
+## Phase 1 — keyframes and effect editing
+
+Design (decided 2026-10-07):
+- An effect is named by `clip_id` + `row` (the row in `clip_effects`).
+- **Values are the MLT values** (what `effect_add`'s `params` already take),
+  not the UI's display numbers. Kdenlive's XML gives `min`/`max` in display
+  units (value × `factor`). `effect_params` converts them to MLT units, so
+  everything the tool reports is in one unit.
+- **Keyframe frames are relative to the clip's first frame on the timeline**
+  (0 = the clip's first frame). Kdenlive stores them in the source clip's
+  time (offset by the clip's in point) unless the parameter is marked
+  `relative`. The tool converts.
+- Tools:
+  - `effect_params {clip_id, row}`: every parameter with name, label, type,
+    value, animated, min/max/default, list choices, and for an animated
+    parameter its keyframes `[{frame, value, type}]`.
+  - `effect_set {clip_id, row, params}`: change fixed values after the add,
+    as one undo step (`AssetUpdateCommand`, which also refreshes the keyframe
+    model).
+  - `effect_keyframes {clip_id, row, param, keyframes:[{frame|seconds, value,
+    type}]}`: replace an animated parameter's keyframes, one undo step. The
+    type is one of the MLT interpolations (linear, discrete, smooth, and the
+    MLT 7 easings).
+  - `effect_enable {clip_id, row, enabled}`.
+
+Progress:
+- [x] effect_params
+- [x] effect_set
+- [x] effect_keyframes
+- [x] effect_enable
+- [x] features.py section 1 + runner: 48/48; e2e 86/86
+- [x] mutation proof: 7/7 caught
+- [x] docs/MCP.md rows + "Effect parameters and keyframes"
+- [x] effect_params schema text: value at frame 0, `animated`
+- [x] commit
+
+Found on the way:
+- Kdenlive stores an un-animated parameter as `0=1`, a single keyframe. The
+  tools report that as one keyframe at frame 0 and `animated: false`.
+- Trimming a colour clip from the left leaves its in point at 0. So the
+  in-point keyframe test uses real media (clip1.mp4).
+
+## Phase 2 notes (read before starting it)
+
+- Compositions: `TimelineModel::getCompositionParameterModel(id)` is public,
+  and its model is the same AssetParameterModel, so `describeParam`,
+  `setParamsUndoable` and `buildAnimation` work unchanged. Planned tools:
+  `composition_params`, `composition_set`, `composition_keyframes`,
+  `composition_move` (`requestCompositionMove`), `composition_resize`
+  (`requestItemResize`). Delete already works through `clip_delete`; say so
+  in the docs or add a `composition_delete` alias.
+- Subtitles: `SubtitleModel` has `editSubtitle(id, text)`, `moveSubtitle`,
+  `requestResize`, `removeSubtitle`. Check which of them push undo; the
+  Q_INVOKABLE `editSubtitle(id, new, old)` / `deleteSubtitle(layer, start,
+  end, text)` are the UI's undoable forms.
+- Guides: `MarkerListModel` has `removeMarker(pos)`, `editMarker(oldPos, pos,
+  comment, type)`, `moveMarker`. Check for undo.
+
+## Log
+
+Newest first. One line per landed step: what, commit, test result.
+
+- 2026-10-07 phase 1: effect_params / effect_set / effect_keyframes / effect_enable. features 48/48, e2e 86/86, mutants 7/7 caught.

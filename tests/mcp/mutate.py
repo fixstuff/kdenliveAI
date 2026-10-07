@@ -1,0 +1,100 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
+# SPDX-FileCopyrightText: 2026 kdenliveAI contributors
+"""
+Mutation proof for the feature tests: each mutant breaks the code on purpose,
+and the suite must FAIL on it. A mutant that survives means a test that does
+not test what it claims.
+
+    tests/mcp/mutate.py SCRATCH_DIR PHASE [MUTANT ...]
+
+Each mutant is built and installed to SCRATCH_DIR/prefix (never the real
+install), the suite runs headless against it, and the source file is
+restored exactly afterwards, whatever happens. The real build is rebuilt at
+the end. Results are appended to SCRATCH_DIR/log.txt.
+"""
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+AI = "src/ai/aicommands.cpp"
+
+# phase -> [(name, file, exact old text, replacement)]
+MUTANTS = {
+    "1": [
+        ("keyframes-ignore-in-point", AI,
+         "    return model->data(idx, AssetParameterModel::ParentInRole).toInt();\n}",
+         "    return 0;\n}"),
+        ("keyframe-types-dropped", AI,
+         "        animation->key_set_type(i, keys.at(i).type);", "        (void)i;"),
+        ("effect-set-not-undoable", AI,
+         "    pCore->pushUndo(new AssetUpdateCommand(model, values));",
+         "    for (const auto &v : values) {\n        model->setParameter(v.first, v.second.toString());\n    }"),
+        ("range-in-display-units", AI,
+         "    if (factor > 0) {\n        min /= factor;\n        max /= factor;\n    }", ""),
+        ("readback-absolute-frames", AI,
+         "        key[QStringLiteral(\"frame\")] = frame - base;", "        key[QStringLiteral(\"frame\")] = frame;"),
+        ("enable-ignored", AI,
+         "        effect->markEnabled(enabled, undo, redo);", ""),
+        ("no-range-check", AI,
+         "        if (paramRange(model, idx, min, max) && (number < min - 1e-9 || number > max + 1e-9)) {",
+         "        if (false) {"),
+    ],
+}
+
+
+def main():
+    if len(sys.argv) < 3 or sys.argv[2] not in MUTANTS:
+        print(__doc__)
+        return 2
+    scratch = Path(sys.argv[1]).resolve()
+    phase = sys.argv[2]
+    only = sys.argv[3:]
+    scratch.mkdir(parents=True, exist_ok=True)
+    prefix = scratch / "prefix"
+    logf = scratch / "log.txt"
+
+    def log(msg):
+        with open(logf, "a") as f:
+            f.write(msg + "\n")
+        print(msg, flush=True)
+
+    survived = 0
+    for name, rel, old, new in MUTANTS[phase]:
+        if only and name not in only:
+            continue
+        path = REPO / rel
+        orig = path.read_text()
+        if orig.count(old) != 1:
+            log(f"{name}: STALE (the text to mutate is not in {rel} exactly once)")
+            survived += 1
+            continue
+        try:
+            path.write_text(orig.replace(old, new))
+            b = subprocess.run(["nice", "-n", "19", "ninja", "-C", "build", "-j4", "kdenlive"], cwd=REPO, capture_output=True, text=True)
+            if b.returncode:
+                log(f"{name}: BUILD FAILED\n{b.stdout[-1500:]}")
+                survived += 1
+                continue
+            subprocess.run(["cmake", "--install", "build", "--prefix", str(prefix)], cwd=REPO, capture_output=True, check=True)
+            env = dict(os.environ, SUITE="features")
+            t = subprocess.run(["timeout", "900", str(REPO / "tests/mcp/run_headless.sh"), str(scratch / f"w-{name}"), str(prefix)],
+                               cwd=REPO, capture_output=True, text=True, env=env)
+            fails = [line for line in t.stdout.splitlines() if line.startswith("FAIL")]
+            verdict = "CAUGHT" if t.returncode != 0 and fails else "SURVIVED"
+            if verdict == "SURVIVED":
+                survived += 1
+            log(f"{name}: {verdict} rc={t.returncode} fails={len(fails)}")
+            for line in fails[:5]:
+                log("   " + line[:200])
+        finally:
+            path.write_text(orig)
+    b = subprocess.run(["nice", "-n", "19", "ninja", "-C", "build", "-j4", "install"], cwd=REPO, capture_output=True, text=True)
+    log(f"source restored; real build reinstalled rc={b.returncode}; survivors={survived}")
+    return 1 if survived else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

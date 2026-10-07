@@ -2,8 +2,9 @@
 # SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
 # SPDX-FileCopyrightText: 2026 kdenliveAI contributors
 #
-# Runs tests/mcp/e2e.py against a fully headless, INSTALLED Kdenlive.
-# Usage: run_headless.sh WORKDIR [PREFIX]   (PREFIX defaults to ~/.local/kdenliveAI)
+# Runs tests/mcp/e2e.py (or, with SUITE=features, tests/mcp/features.py)
+# against a fully headless, INSTALLED Kdenlive.
+# Usage: [SUITE=e2e|features] run_headless.sh WORKDIR [PREFIX]   (PREFIX defaults to ~/.local/kdenliveAI)
 #
 # Install first: ninja -C build install. The uninstalled build tree has none
 # of Kdenlive's own data/transitions or data/effects XML, so "dissolve",
@@ -22,6 +23,8 @@ set -u
 REPO=$(cd "$(dirname "$0")/../.." && pwd)
 W=${1:?usage: run_headless.sh WORKDIR [PREFIX]}
 PREFIX=${2:-$HOME/.local/kdenliveAI}
+SUITE=${SUITE:-e2e}
+case "$SUITE" in e2e|features) ;; *) echo "SUITE must be e2e or features"; exit 2;; esac
 [ -x "$PREFIX/bin/kdenlive" ] || { echo "no installed kdenlive in $PREFIX (ninja -C build install)"; exit 2; }
 # Another Kdenlive already serving the port would take every call, and the
 # suite would test that instance instead of the one it launches.
@@ -46,7 +49,7 @@ export PATH=$PREFIX/bin:\$PATH
 $PREFIX/bin/kdenlive > $W/kdenlive.log 2>&1 &
 KP=\$!
 for i in \$(seq 1 120); do curl -sf http://127.0.0.1:8395/health >/dev/null && break; sleep 1; done
-python3 $REPO/tests/mcp/e2e.py --media-dir $W/media --out-dir $W/out
+python3 $REPO/tests/mcp/$SUITE.py --media-dir $W/media --out-dir $W/out
 RC=\$?
 # What the virtual screen showed at the end: a stuck modal dialog shows up here.
 ffmpeg -nostdin -v error -f x11grab -video_size 1920x1080 -i "\$DISPLAY" -frames:v 1 $W/screen.png

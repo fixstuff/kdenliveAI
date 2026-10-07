@@ -96,6 +96,7 @@ JSON Schema. The set, in workflow order:
 | `track_add` | add an audio or video track; its `name` comes back as `label` in `timeline_list` |
 | `clip_insert`, `clip_move`, `clip_cut`, `clip_resize`, `clip_delete` | place and edit clips on the timeline. `clip_insert` of a clip with picture and sound on a video track brings the sound onto that track's mirror audio track, grouped, and returns `audio_clip_id` / `audio_track_id`; when the mirror is missing (a video track added later) or occupied, the picture lands alone and `audio_not_placed` says why. Each fails cleanly (no half-apply) if the edit would overlap another clip. `clip_delete` is all or nothing, as one undo step |
 | `effect_list`, `effect_add`, `clip_effects`, `effect_remove` | effects on a timeline clip. `effect_add` acts on the one clip named, never on the rest of its group; its `params` land on the row it just added, and an unknown parameter name changes nothing |
+| `effect_params`, `effect_set`, `effect_keyframes`, `effect_enable` | read and change an effect after it is added: every parameter with its type, value, range, list choices and keyframes; change values as one undo step; animate a parameter with keyframes (numbers, Transform's rect for pan/zoom, points, colors; Kdenlive's interpolation types); bypass it and turn it back on. See Effect parameters and keyframes below |
 | `audio_fade`, `clip_volume` | the two edits that matter most for narration/music: Kdenlive's own `fadein`/`fadeout` effects, and the built-in `volume` effect in dB (−100 to 50). Both need a clip that carries audio; for the video half of an A/V clip the error names its audio clip |
 | `composition_add`, `composition_list` | transitions/compositions (dissolve, wipe, ...). The direction is chosen as the timeline UI chooses it — when the `b_track` clip ends first the transition runs top to bottom and the reply says `reversed: true`; `reverse` forces it. `b_track` is where it is planted; `a_track` (optional, a track id below `b_track`) is the background it composites against — omitted, Kdenlive picks its own automatic choice |
 | `guide_add` | a marker on the timeline; a position that already has one is an error |
@@ -168,6 +169,34 @@ asked, changes nothing, and takes the answer as an argument:
 
 `project_open` of the project already open loads it again from disk, so
 `discard_changes` really discards and `autosave: "recover"` really recovers.
+
+### Effect parameters and keyframes
+
+An effect is named by `clip_id` and `row`, its row in `clip_effects`.
+
+- **Values are MLT values**, the ones `effect_add`'s `params` already take.
+  The Kdenlive UI shows some numbers scaled: Intensity reads 100 % where MLT
+  holds 1. `effect_params` gives `display_factor` when the two differ, and
+  its `min`/`max` are in MLT units, so everything it reports is in one unit.
+- **Keyframe frames count from the clip's first frame on the timeline** (0),
+  whatever its in point in the source. Kdenlive stores them in the source
+  clip's time, and the tools convert both ways.
+- A parameter that is not animated is one keyframe at frame 0, as
+  Kdenlive's keyframe editor shows it. `animated` is true when there are
+  more. `value` is the value at the clip's first frame.
+- `effect_keyframes` replaces all of a parameter's keyframes at once, one
+  undo step. Each keyframe's `type` is how the value moves from it to the
+  next: `linear` (default), `discrete`, `smooth`, `smooth_natural`, and the
+  ease curves `bounce`, `cubic`, `exponential`, `circular`, `elastic`, each
+  `_in` or `_out`. Before the first keyframe the value holds.
+- `effect_set` with one value on an animated parameter replaces its
+  keyframes with that fixed value.
+- Everything is checked before anything changes: an unknown parameter, a
+  value outside `min`/`max`, a list value not among its `choices`, a frame
+  outside the clip, two keyframes on one frame.
+- Not writable here yet: the fake rect/point parameters (one widget over
+  several MLT properties), the rotoscoping spline, and UI-only parameter
+  types. `effect_params` marks each with `settable` / `keyframable`.
 
 ### Undoing
 
@@ -260,6 +289,12 @@ is currently undone, so a build pass gone wrong can be walked back precisely.
   build a project, assemble a timeline, cut/move/delete, fades and volume,
   a composition, a title and a subtitle, screenshots, a render (with its
   audio levels measured, not just its streams), undo/redo, save and reopen
+- `tests/mcp/features.py` — the tools added by `docs/MCP_ROADMAP.md`, one
+  section per phase; reads every result back from the model and measures
+  the rendered frames (`SUITE=features run_headless.sh WORKDIR`)
+- `tests/mcp/mutate.py SCRATCH PHASE` — the mutation proof for a phase:
+  breaks the code on purpose, installs to a scratch prefix, and the suite
+  must fail on every mutant
 - `tests/mcp/run_headless.sh WORKDIR` — the only way to run it: against
   the installed build, fully headless (private D-Bus, virtual X, no
   Wayland, private config). Install first with `ninja -C build install`.

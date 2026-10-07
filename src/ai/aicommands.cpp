@@ -385,6 +385,480 @@ std::shared_ptr<EffectItemModel> appendClipEffect(const std::shared_ptr<Timeline
     return added;
 }
 
+// ---------------------------------------------------------------------------
+// Asset parameters: reading, setting and keyframing the parameters of any
+// AssetParameterModel (a clip effect today; a composition is the same model).
+//
+// Values are the MLT values, the same ones effect_add's params take. The
+// effect XML gives min/max in the UI's display units (MLT value × factor) but
+// default in MLT units, so min/max are divided by the factor and everything
+// reported is in one unit.
+//
+// Keyframe frames are relative to the item's first frame (0 = the clip's first
+// frame on the timeline). Kdenlive stores them in the source clip's time —
+// offset by the clip's in point — unless the parameter is marked relative
+// (KeyframeModel::parseAnimProperty), so the offset is added and taken off here.
+// ---------------------------------------------------------------------------
+
+QModelIndex paramIndex(const std::shared_ptr<AssetParameterModel> &model, const QString &name)
+{
+    for (int row = 0; row < model->rowCount(); ++row) {
+        const QModelIndex idx = model->index(row, 0);
+        if (model->data(idx, AssetParameterModel::NameRole).toString() == name) {
+            return idx;
+        }
+    }
+    return {};
+}
+
+ParamType paramType(const std::shared_ptr<AssetParameterModel> &model, const QModelIndex &idx)
+{
+    return model->data(idx, AssetParameterModel::TypeRole).value<ParamType>();
+}
+
+QString paramTypeName(ParamType type)
+{
+    switch (type) {
+    case ParamType::Double:
+        return QStringLiteral("double");
+    case ParamType::List:
+    case ParamType::ListWithDependency:
+        return QStringLiteral("list");
+    case ParamType::UrlList:
+        return QStringLiteral("urllist");
+    case ParamType::Bool:
+        return QStringLiteral("bool");
+    case ParamType::Switch:
+        return QStringLiteral("switch");
+    case ParamType::EffectButtons:
+        return QStringLiteral("buttons");
+    case ParamType::MultiSwitch:
+        return QStringLiteral("multiswitch");
+    case ParamType::AnimatedRect:
+        return QStringLiteral("rect");
+    case ParamType::AnimatedFakeRect:
+        return QStringLiteral("fakerect_animated");
+    case ParamType::FakeRect:
+        return QStringLiteral("fakerect");
+    case ParamType::AnimatedPoint:
+        return QStringLiteral("point_animated");
+    case ParamType::Point:
+        return QStringLiteral("point");
+    case ParamType::AnimatedFakePoint:
+        return QStringLiteral("fakepoint_animated");
+    case ParamType::FakePoint:
+        return QStringLiteral("fakepoint");
+    case ParamType::Geometry:
+        return QStringLiteral("geometry");
+    case ParamType::KeyframeParam:
+        return QStringLiteral("number_animated");
+    case ParamType::Color:
+        return QStringLiteral("color");
+    case ParamType::FixedColor:
+        return QStringLiteral("color_fixed");
+    case ParamType::ColorWheel:
+        return QStringLiteral("colorwheel");
+    case ParamType::Position:
+        return QStringLiteral("position");
+    case ParamType::Curve:
+        return QStringLiteral("curve");
+    case ParamType::Bezier_spline:
+        return QStringLiteral("bezier_spline");
+    case ParamType::Roto_spline:
+        return QStringLiteral("roto_spline");
+    case ParamType::Wipe:
+        return QStringLiteral("wipe");
+    case ParamType::Url:
+        return QStringLiteral("url");
+    case ParamType::Keywords:
+        return QStringLiteral("keywords");
+    case ParamType::Fontfamily:
+        return QStringLiteral("font");
+    case ParamType::Filterjob:
+        return QStringLiteral("filterjob");
+    case ParamType::Readonly:
+        return QStringLiteral("readonly");
+    case ParamType::Hidden:
+        return QStringLiteral("hidden");
+    case ParamType::Unknown:
+        break;
+    }
+    return QStringLiteral("unknown");
+}
+
+// Types whose value is one plain string or number this channel can write.
+// The fake rects/points spread one widget over several MLT properties, the
+// roto spline is a JSON path, and the rest are UI-only or computed — those are
+// refused by name rather than half-written.
+bool paramSettable(ParamType type)
+{
+    switch (type) {
+    case ParamType::Double:
+    case ParamType::List:
+    case ParamType::ListWithDependency:
+    case ParamType::UrlList:
+    case ParamType::Bool:
+    case ParamType::Switch:
+    case ParamType::AnimatedRect:
+    case ParamType::AnimatedPoint:
+    case ParamType::Point:
+    case ParamType::Geometry:
+    case ParamType::KeyframeParam:
+    case ParamType::Color:
+    case ParamType::FixedColor:
+    case ParamType::Position:
+    case ParamType::Curve:
+    case ParamType::Bezier_spline:
+    case ParamType::Wipe:
+    case ParamType::Url:
+    case ParamType::Keywords:
+    case ParamType::Fontfamily:
+        return true;
+    default:
+        return false;
+    }
+}
+
+// The types whose keyframes this channel writes: one number, or one string
+// per keyframe (a rect "x y w h opacity", a point "x y", a color).
+bool paramKeyframable(ParamType type)
+{
+    return type == ParamType::KeyframeParam || type == ParamType::AnimatedRect || type == ParamType::AnimatedPoint || type == ParamType::Color;
+}
+
+bool paramIsNumber(ParamType type)
+{
+    return type == ParamType::Double || type == ParamType::KeyframeParam;
+}
+
+// Kdenlive's own keyframe types (KeyframeType::KeyframeEnum), by the names the
+// tools use. Only these: the keyframe editor shows no others.
+const QList<QPair<QString, mlt_keyframe_type>> &keyframeTypes()
+{
+    static const QList<QPair<QString, mlt_keyframe_type>> types = {
+        {QStringLiteral("linear"), mlt_keyframe_linear},
+        {QStringLiteral("discrete"), mlt_keyframe_discrete},
+        {QStringLiteral("smooth"), mlt_keyframe_smooth},
+        {QStringLiteral("smooth_natural"), mlt_keyframe_smooth_natural},
+        {QStringLiteral("bounce_in"), mlt_keyframe_bounce_in},
+        {QStringLiteral("bounce_out"), mlt_keyframe_bounce_out},
+        {QStringLiteral("cubic_in"), mlt_keyframe_cubic_in},
+        {QStringLiteral("cubic_out"), mlt_keyframe_cubic_out},
+        {QStringLiteral("exponential_in"), mlt_keyframe_exponential_in},
+        {QStringLiteral("exponential_out"), mlt_keyframe_exponential_out},
+        {QStringLiteral("circular_in"), mlt_keyframe_circular_in},
+        {QStringLiteral("circular_out"), mlt_keyframe_circular_out},
+        {QStringLiteral("elastic_in"), mlt_keyframe_elastic_in},
+        {QStringLiteral("elastic_out"), mlt_keyframe_elastic_out},
+    };
+    return types;
+}
+
+QString keyframeTypeName(mlt_keyframe_type type)
+{
+    for (const auto &entry : keyframeTypes()) {
+        if (entry.second == type) {
+            return entry.first;
+        }
+    }
+    return QStringLiteral("mlt_%1").arg(int(type));
+}
+
+QStringList keyframeTypeNames()
+{
+    QStringList names;
+    for (const auto &entry : keyframeTypes()) {
+        names << entry.first;
+    }
+    return names;
+}
+
+// The frame Kdenlive's animation string counts from: the clip's in point, or 0
+// for a parameter marked relative.
+int keyframeBase(const std::shared_ptr<AssetParameterModel> &model, const QModelIndex &idx)
+{
+    if (model->data(idx, AssetParameterModel::RelativePosRole).toBool()) {
+        return 0;
+    }
+    return model->data(idx, AssetParameterModel::ParentInRole).toInt();
+}
+
+// min/max in MLT units, or false when the XML gives none (or a %width-style
+// one that does not parse as a number).
+bool paramRange(const std::shared_ptr<AssetParameterModel> &model, const QModelIndex &idx, double &min, double &max)
+{
+    bool okMin = false;
+    bool okMax = false;
+    const double factor = model->data(idx, AssetParameterModel::FactorRole).toDouble();
+    min = model->data(idx, AssetParameterModel::MinRole).toDouble(&okMin);
+    max = model->data(idx, AssetParameterModel::MaxRole).toDouble(&okMax);
+    if (!okMin || !okMax || min >= max) {
+        return false;
+    }
+    if (factor > 0) {
+        min /= factor;
+        max /= factor;
+    }
+    return true;
+}
+
+// The keyframes an animated parameter holds, frames relative to the item.
+// A fixed value is one keyframe at frame 0, as Kdenlive's keyframe editor
+// shows it — whether stored as "0=1" (Kdenlive's own default) or as a plain
+// "1" (MLT's constant, what effect_set writes).
+QJsonArray readKeyframes(const std::shared_ptr<AssetParameterModel> &model, const QModelIndex &idx)
+{
+    QJsonArray out;
+    const QString name = model->data(idx, AssetParameterModel::NameRole).toString();
+    const QString anim = model->getParam(name);
+    const ParamType type = paramType(model, idx);
+    if (!anim.contains(QLatin1Char('='))) {
+        QJsonObject key;
+        key[QStringLiteral("frame")] = 0;
+        bool ok = false;
+        const double number = anim.toDouble(&ok);
+        key[QStringLiteral("value")] = paramIsNumber(type) && ok ? QJsonValue(number) : QJsonValue(anim);
+        key[QStringLiteral("type")] = keyframeTypeName(mlt_keyframe_linear);
+        out << key;
+        return out;
+    }
+    const int base = keyframeBase(model, idx);
+    const int length = base + model->data(idx, AssetParameterModel::ParentDurationRole).toInt();
+    Mlt::Properties props;
+    model->passProperties(props);
+    props.set("key", anim.toUtf8().constData());
+    // A query with a length is what makes MLT parse the string.
+    (void)props.anim_get_double("key", 0, length);
+    Mlt::Animation animation = props.get_animation("key");
+    if (!animation.is_valid()) {
+        return out;
+    }
+    for (int i = 0; i < animation.key_count(); ++i) {
+        int frame = 0;
+        mlt_keyframe_type kfType = mlt_keyframe_linear;
+        animation.key_get(i, frame, kfType);
+        QJsonObject key;
+        key[QStringLiteral("frame")] = frame - base;
+        if (paramIsNumber(type)) {
+            key[QStringLiteral("value")] = props.anim_get_double("key", frame, length);
+        } else {
+            key[QStringLiteral("value")] = QString::fromUtf8(props.anim_get("key", frame, length));
+        }
+        key[QStringLiteral("type")] = keyframeTypeName(kfType);
+        out << key;
+    }
+    return out;
+}
+
+QJsonObject describeParam(const std::shared_ptr<AssetParameterModel> &model, const QModelIndex &idx)
+{
+    const ParamType type = paramType(model, idx);
+    const QString name = model->data(idx, AssetParameterModel::NameRole).toString();
+    QJsonObject entry;
+    entry[QStringLiteral("name")] = name;
+    entry[QStringLiteral("label")] = model->data(idx, Qt::DisplayRole).toString();
+    entry[QStringLiteral("type")] = paramTypeName(type);
+    entry[QStringLiteral("settable")] = paramSettable(type);
+    entry[QStringLiteral("keyframable")] = paramKeyframable(type);
+    // An animated parameter's value is its value at the item's first frame;
+    // "animated" says whether it changes, and "keyframes" says how.
+    if (paramKeyframable(type)) {
+        const QJsonArray keys = readKeyframes(model, idx);
+        entry[QStringLiteral("keyframes")] = keys;
+        entry[QStringLiteral("animated")] = keys.size() > 1;
+        if (!keys.isEmpty()) {
+            entry[QStringLiteral("value")] = keys.first().toObject().value(QStringLiteral("value"));
+        }
+    } else {
+        const QString value = model->getParam(name);
+        bool ok = false;
+        const double number = value.toDouble(&ok);
+        entry[QStringLiteral("value")] = paramIsNumber(type) && ok ? QJsonValue(number) : QJsonValue(value);
+    }
+    if (paramIsNumber(type)) {
+        double min = 0;
+        double max = 0;
+        if (paramRange(model, idx, min, max)) {
+            entry[QStringLiteral("min")] = min;
+            entry[QStringLiteral("max")] = max;
+        }
+        bool ok = false;
+        const double def = model->data(idx, AssetParameterModel::DefaultRole).toDouble(&ok);
+        if (ok) {
+            entry[QStringLiteral("default")] = def;
+        }
+        const double factor = model->data(idx, AssetParameterModel::FactorRole).toDouble();
+        if (factor > 0 && !qFuzzyCompare(factor, 1.0)) {
+            entry[QStringLiteral("display_factor")] = factor;
+        }
+        const QString suffix = model->data(idx, AssetParameterModel::SuffixRole).toString();
+        if (!suffix.isEmpty()) {
+            entry[QStringLiteral("display_suffix")] = suffix;
+        }
+    } else {
+        const QString def = model->data(idx, AssetParameterModel::DefaultRole).toString();
+        if (!def.isEmpty()) {
+            entry[QStringLiteral("default")] = def;
+        }
+    }
+    if (type == ParamType::List || type == ParamType::ListWithDependency) {
+        const QStringList values = model->data(idx, AssetParameterModel::ListValuesRole).toStringList();
+        const QStringList names = model->data(idx, AssetParameterModel::ListNamesRole).toStringList();
+        QJsonArray choices;
+        for (int i = 0; i < values.size(); ++i) {
+            QJsonObject choice;
+            choice[QStringLiteral("value")] = values.at(i);
+            if (i < names.size() && !names.at(i).isEmpty()) {
+                choice[QStringLiteral("label")] = names.at(i);
+            }
+            choices << choice;
+        }
+        entry[QStringLiteral("choices")] = choices;
+    }
+    return entry;
+}
+
+// One value checked against its parameter and turned into the MLT string.
+bool paramValueToMlt(const std::shared_ptr<AssetParameterModel> &model, const QModelIndex &idx, const QJsonValue &value, QString &out, QString &error)
+{
+    const ParamType type = paramType(model, idx);
+    const QString name = model->data(idx, AssetParameterModel::NameRole).toString();
+    if (paramIsNumber(type)) {
+        if (!value.isDouble() || !std::isfinite(value.toDouble())) {
+            error = QStringLiteral("%1 takes a number").arg(name);
+            return false;
+        }
+        const double number = value.toDouble();
+        double min = 0;
+        double max = 0;
+        if (paramRange(model, idx, min, max) && (number < min - 1e-9 || number > max + 1e-9)) {
+            error = QStringLiteral("%1 must be from %2 to %3, got %4").arg(name).arg(min).arg(max).arg(number);
+            return false;
+        }
+        out = QString::number(number, 'g', 12);
+        return true;
+    }
+    if (type == ParamType::Bool) {
+        if (value.isBool()) {
+            out = value.toBool() ? QStringLiteral("1") : QStringLiteral("0");
+            return true;
+        }
+        if (value.isDouble() && (value.toInt() == 0 || value.toInt() == 1)) {
+            out = QString::number(value.toInt());
+            return true;
+        }
+        error = QStringLiteral("%1 takes true or false").arg(name);
+        return false;
+    }
+    if (value.isDouble()) {
+        out = QString::number(value.toDouble(), 'g', 12);
+    } else if (value.isString()) {
+        out = value.toString();
+    } else if (value.isBool()) {
+        out = value.toBool() ? QStringLiteral("1") : QStringLiteral("0");
+    } else {
+        error = QStringLiteral("%1 takes a string or a number").arg(name);
+        return false;
+    }
+    if (type == ParamType::List || type == ParamType::ListWithDependency) {
+        const QStringList values = model->data(idx, AssetParameterModel::ListValuesRole).toStringList();
+        if (!values.isEmpty() && !values.contains(out)) {
+            error = QStringLiteral("%1 must be one of: %2").arg(name, values.join(QStringLiteral(", ")));
+            return false;
+        }
+    }
+    if ((type == ParamType::Color || type == ParamType::FixedColor) && out.startsWith(QLatin1Char('#'))) {
+        out = normalizeColor(out);
+    }
+    return true;
+}
+
+// Every name in params checked before anything is written, then all of them
+// written as one undo step (AssetUpdateCommand: the effect stack's own
+// "update parameters" command, which also refreshes the keyframe model).
+bool setParamsUndoable(const std::shared_ptr<AssetParameterModel> &model, const QJsonObject &params, QJsonArray &changed, QString &error)
+{
+    if (params.isEmpty()) {
+        error = QStringLiteral("params is empty");
+        return false;
+    }
+    QVector<QPair<QString, QVariant>> values;
+    for (auto it = params.constBegin(); it != params.constEnd(); ++it) {
+        const QModelIndex idx = paramIndex(model, it.key());
+        if (!idx.isValid()) {
+            error = QStringLiteral("no parameter \"%1\"; effect_params lists them").arg(it.key());
+            return false;
+        }
+        const ParamType type = paramType(model, idx);
+        if (!paramSettable(type)) {
+            error = QStringLiteral("parameter \"%1\" (%2) cannot be set over MCP").arg(it.key(), paramTypeName(type));
+            return false;
+        }
+        QString mlt;
+        if (!paramValueToMlt(model, idx, it.value(), mlt, error)) {
+            return false;
+        }
+        values.append({it.key(), mlt});
+        changed << it.key();
+    }
+    pCore->pushUndo(new AssetUpdateCommand(model, values));
+    return true;
+}
+
+struct KeyIn
+{
+    int frame;
+    QJsonValue value;
+    mlt_keyframe_type type;
+};
+
+// The animation string for keys (frames relative to the item, sorted, unique,
+// checked), written the way KeyframeModel::getAnimProperty writes its own.
+bool buildAnimation(const std::shared_ptr<AssetParameterModel> &model, const QModelIndex &idx, QList<KeyIn> keys, QString &anim, QString &error)
+{
+    const ParamType type = paramType(model, idx);
+    const QString name = model->data(idx, AssetParameterModel::NameRole).toString();
+    const int base = keyframeBase(model, idx);
+    const int duration = model->data(idx, AssetParameterModel::ParentDurationRole).toInt();
+    std::sort(keys.begin(), keys.end(), [](const KeyIn &a, const KeyIn &b) { return a.frame < b.frame; });
+    for (int i = 0; i < keys.size(); ++i) {
+        if (keys.at(i).frame < 0 || (duration > 0 && keys.at(i).frame >= duration)) {
+            error = QStringLiteral("keyframe at frame %1 is outside the item (frames 0 to %2)").arg(keys.at(i).frame).arg(duration - 1);
+            return false;
+        }
+        if (i > 0 && keys.at(i).frame == keys.at(i - 1).frame) {
+            error = QStringLiteral("two keyframes at frame %1").arg(keys.at(i).frame);
+            return false;
+        }
+    }
+    Mlt::Properties props;
+    model->passProperties(props);
+    for (const KeyIn &key : keys) {
+        QString mlt;
+        if (!paramValueToMlt(model, idx, key.value, mlt, error)) {
+            error = QStringLiteral("keyframe at frame %1: %2").arg(key.frame).arg(error);
+            return false;
+        }
+        if (paramIsNumber(type)) {
+            props.anim_set("key", mlt.toDouble(), base + key.frame);
+        } else {
+            props.anim_set("key", mlt.toUtf8().constData(), base + key.frame);
+        }
+    }
+    std::unique_ptr<Mlt::Animation> animation(props.get_anim("key"));
+    if (!animation || !animation->is_valid() || animation->key_count() != keys.size()) {
+        error = QStringLiteral("MLT did not take the keyframes for %1").arg(name);
+        return false;
+    }
+    for (int i = 0; i < keys.size(); ++i) {
+        animation->key_set_type(i, keys.at(i).type);
+    }
+    char *cut = animation->serialize_cut();
+    anim = QString::fromUtf8(cut);
+    free(cut);
+    return true;
+}
+
 } // namespace
 
 // ===========================================================================
@@ -563,6 +1037,10 @@ bool AiCommands::execute(const QJsonObject &command, QJsonObject &result, QStrin
         {QStringLiteral("effect_add"), &AiCommands::cmdEffectAdd},
         {QStringLiteral("clip_effects"), &AiCommands::cmdClipEffects},
         {QStringLiteral("effect_remove"), &AiCommands::cmdEffectRemove},
+        {QStringLiteral("effect_params"), &AiCommands::cmdEffectParams},
+        {QStringLiteral("effect_set"), &AiCommands::cmdEffectSet},
+        {QStringLiteral("effect_keyframes"), &AiCommands::cmdEffectKeyframes},
+        {QStringLiteral("effect_enable"), &AiCommands::cmdEffectEnable},
         {QStringLiteral("audio_fade"), &AiCommands::cmdAudioFade},
         {QStringLiteral("clip_volume"), &AiCommands::cmdClipVolume},
         {QStringLiteral("composition_add"), &AiCommands::cmdCompositionAdd},
@@ -1512,6 +1990,165 @@ bool AiCommands::cmdEffectRemove(const QJsonObject &command, QJsonObject &result
     stack->removeEffect(effect);
     result[QStringLiteral("clip_id")] = clipId;
     result[QStringLiteral("row")] = row;
+    return true;
+}
+
+std::shared_ptr<EffectItemModel> AiCommands::effectAt(const QJsonObject &command, int &clipId, QString &error)
+{
+    std::shared_ptr<TimelineItemModel> timeline = currentTimeline(error);
+    if (!timeline) {
+        return nullptr;
+    }
+    clipId = command.value(QStringLiteral("clip_id")).toInt(-1);
+    if (clipId < 0 || !timeline->isClip(clipId)) {
+        error = QStringLiteral("unknown clip_id");
+        return nullptr;
+    }
+    if (!command.value(QStringLiteral("row")).isDouble()) {
+        error = QStringLiteral("row is required (the row in clip_effects)");
+        return nullptr;
+    }
+    const int row = command.value(QStringLiteral("row")).toInt(-1);
+    std::shared_ptr<EffectStackModel> stack = timeline->getClipEffectStackModel(clipId);
+    if (!stack || row < 0 || row >= stack->rowCount()) {
+        error = QStringLiteral("clip %1 has no effect row %2").arg(clipId).arg(row);
+        return nullptr;
+    }
+    std::shared_ptr<EffectItemModel> effect = std::dynamic_pointer_cast<EffectItemModel>(stack->getEffectStackRow(row));
+    if (!effect) {
+        error = QStringLiteral("clip %1 row %2 is an effect group, not an effect").arg(clipId).arg(row);
+        return nullptr;
+    }
+    return effect;
+}
+
+bool AiCommands::cmdEffectParams(const QJsonObject &command, QJsonObject &result, QString &error)
+{
+    int clipId = -1;
+    std::shared_ptr<EffectItemModel> effect = effectAt(command, clipId, error);
+    if (!effect) {
+        return false;
+    }
+    QJsonArray params;
+    for (int row = 0; row < effect->rowCount(); ++row) {
+        params << describeParam(effect, effect->index(row, 0));
+    }
+    result[QStringLiteral("clip_id")] = clipId;
+    result[QStringLiteral("row")] = command.value(QStringLiteral("row")).toInt();
+    result[QStringLiteral("effect_id")] = effect->getAssetId();
+    result[QStringLiteral("name")] = EffectsRepository::get()->getName(effect->getAssetId());
+    result[QStringLiteral("enabled")] = effect->isAssetEnabled();
+    result[QStringLiteral("params")] = params;
+    return true;
+}
+
+bool AiCommands::cmdEffectSet(const QJsonObject &command, QJsonObject &result, QString &error)
+{
+    int clipId = -1;
+    std::shared_ptr<EffectItemModel> effect = effectAt(command, clipId, error);
+    if (!effect) {
+        return false;
+    }
+    QJsonArray changed;
+    if (!setParamsUndoable(effect, command.value(QStringLiteral("params")).toObject(), changed, error)) {
+        return false;
+    }
+    result[QStringLiteral("clip_id")] = clipId;
+    result[QStringLiteral("row")] = command.value(QStringLiteral("row")).toInt();
+    result[QStringLiteral("changed")] = changed;
+    return true;
+}
+
+bool AiCommands::cmdEffectKeyframes(const QJsonObject &command, QJsonObject &result, QString &error)
+{
+    int clipId = -1;
+    std::shared_ptr<EffectItemModel> effect = effectAt(command, clipId, error);
+    if (!effect) {
+        return false;
+    }
+    const QString name = command.value(QStringLiteral("param")).toString();
+    const QModelIndex idx = paramIndex(effect, name);
+    if (!idx.isValid()) {
+        error = QStringLiteral("no parameter \"%1\"; effect_params lists them").arg(name);
+        return false;
+    }
+    const ParamType type = paramType(effect, idx);
+    if (!paramKeyframable(type)) {
+        error = QStringLiteral("parameter \"%1\" (%2) cannot be keyframed over MCP").arg(name, paramTypeName(type));
+        return false;
+    }
+    const QJsonArray input = command.value(QStringLiteral("keyframes")).toArray();
+    if (input.isEmpty()) {
+        error = QStringLiteral("keyframes is required: at least one {frame, value}; to drop the animation, effect_set a single value");
+        return false;
+    }
+    QList<KeyIn> keys;
+    for (const QJsonValue &entry : input) {
+        const QJsonObject key = entry.toObject();
+        int frame = 0;
+        if (!key.contains(QStringLiteral("frame")) && !key.contains(QStringLiteral("seconds"))) {
+            error = QStringLiteral("every keyframe needs frame (or seconds)");
+            return false;
+        }
+        if (!resolveFrames(key, QStringLiteral("frame"), QStringLiteral("seconds"), frame, error)) {
+            return false;
+        }
+        if (!key.contains(QStringLiteral("value"))) {
+            error = QStringLiteral("keyframe at frame %1 has no value").arg(frame);
+            return false;
+        }
+        mlt_keyframe_type kfType = mlt_keyframe_linear;
+        if (key.contains(QStringLiteral("type"))) {
+            const QString typeName = key.value(QStringLiteral("type")).toString();
+            bool found = false;
+            for (const auto &known : keyframeTypes()) {
+                if (known.first == typeName) {
+                    kfType = known.second;
+                    found = true;
+                }
+            }
+            if (!found) {
+                error = QStringLiteral("unknown keyframe type \"%1\"; one of: %2").arg(typeName, keyframeTypeNames().join(QStringLiteral(", ")));
+                return false;
+            }
+        }
+        keys.append({frame, key.value(QStringLiteral("value")), kfType});
+    }
+    QString anim;
+    if (!buildAnimation(effect, idx, keys, anim, error)) {
+        return false;
+    }
+    pCore->pushUndo(new AssetUpdateCommand(effect, {{name, anim}}));
+    result[QStringLiteral("clip_id")] = clipId;
+    result[QStringLiteral("row")] = command.value(QStringLiteral("row")).toInt();
+    result[QStringLiteral("param")] = name;
+    result[QStringLiteral("keyframes")] = readKeyframes(effect, idx);
+    return true;
+}
+
+bool AiCommands::cmdEffectEnable(const QJsonObject &command, QJsonObject &result, QString &error)
+{
+    int clipId = -1;
+    std::shared_ptr<EffectItemModel> effect = effectAt(command, clipId, error);
+    if (!effect) {
+        return false;
+    }
+    if (!command.value(QStringLiteral("enabled")).isBool()) {
+        error = QStringLiteral("enabled (true or false) is required");
+        return false;
+    }
+    const bool enabled = command.value(QStringLiteral("enabled")).toBool();
+    const bool changed = effect->isAssetEnabled() != enabled;
+    if (changed) {
+        Fun undo = []() { return true; };
+        Fun redo = []() { return true; };
+        effect->markEnabled(enabled, undo, redo);
+        pCore->pushUndo(undo, redo, enabled ? QStringLiteral("Enable effect") : QStringLiteral("Disable effect"));
+    }
+    result[QStringLiteral("clip_id")] = clipId;
+    result[QStringLiteral("row")] = command.value(QStringLiteral("row")).toInt();
+    result[QStringLiteral("enabled")] = effect->isAssetEnabled();
+    result[QStringLiteral("changed")] = changed;
     return true;
 }
 
@@ -2485,6 +3122,59 @@ QJsonArray AiCommands::toolSpecs()
 
     tools << toolSpec("effect_remove", "Remove one effect from a timeline clip by its row (from clip_effects).",
                       {{"clip_id", "integer", "id of the clip", true}, {"row", "integer", "row index from clip_effects", true}});
+
+    tools << toolSpec("effect_params",
+                      "Every parameter of one effect on a timeline clip: name, label, type, value, whether it can be "
+                      "set or keyframed here, min/max/default, list choices, and for a keyframable parameter its "
+                      "keyframes [{frame, value, type}] and whether it is animated (more than one keyframe; a fixed "
+                      "value is one keyframe at frame 0, and value is the value at the clip's first frame). Values "
+                      "are MLT values, the ones effect_add / effect_set take (the UI shows a number times "
+                      "display_factor). Keyframe frames count from the clip's first frame (0).",
+                      {{"clip_id", "integer", "id of the clip", true}, {"row", "integer", "row index from clip_effects", true}});
+
+    tools << toolSpec("effect_set",
+                      "Change parameters of an effect already on a clip, as one undo step. Every name and value is "
+                      "checked first; one bad one changes nothing. Setting a single value on an animated parameter "
+                      "replaces its keyframes with that fixed value.",
+                      {{"clip_id", "integer", "id of the clip", true},
+                       {"row", "integer", "row index from clip_effects", true},
+                       {"params", "object", "parameter name -> value (number, string, or true/false for a bool)", true, objectSchema()}});
+
+    {
+        QJsonObject key;
+        key[QStringLiteral("type")] = QStringLiteral("object");
+        QJsonObject props;
+        props[QStringLiteral("frame")] = QJsonObject{{QStringLiteral("type"), QStringLiteral("integer")},
+                                                     {QStringLiteral("description"), QStringLiteral("frames from the clip's first frame")}};
+        props[QStringLiteral("seconds")] = QJsonObject{{QStringLiteral("type"), QStringLiteral("number")},
+                                                       {QStringLiteral("description"), QStringLiteral("instead of frame")}};
+        props[QStringLiteral("value")] = QJsonObject{
+            {QStringLiteral("description"), QStringLiteral("a number, or for a rect \"x y w h opacity\", a point \"x y\", a color \"#RRGGBB\"")}};
+        QJsonArray typeNames;
+        for (const QString &n : keyframeTypeNames()) {
+            typeNames << n;
+        }
+        props[QStringLiteral("type")] = QJsonObject{{QStringLiteral("type"), QStringLiteral("string")},
+                                                    {QStringLiteral("enum"), typeNames},
+                                                    {QStringLiteral("description"), QStringLiteral("interpolation from this keyframe to the next (default linear)")}};
+        key[QStringLiteral("properties")] = props;
+        QJsonObject items;
+        items[QStringLiteral("items")] = key;
+        tools << toolSpec("effect_keyframes",
+                          "Animate one parameter of an effect on a clip: replace its keyframes with the ones given, as "
+                          "one undo step. Frames count from the clip's first frame (0) and must lie inside the clip; "
+                          "before the first keyframe the parameter holds the first value. Values are checked like "
+                          "effect_set's. Returns the keyframes the effect now holds.",
+                          {{"clip_id", "integer", "id of the clip", true},
+                           {"row", "integer", "row index from clip_effects", true},
+                           {"param", "string", "parameter name (effect_params shows which are keyframable)", true},
+                           {"keyframes", "array", "[{frame|seconds, value, type}]", true, items}});
+    }
+
+    tools << toolSpec("effect_enable", "Turn one effect on a clip off or back on, keeping its settings. One undo step.",
+                      {{"clip_id", "integer", "id of the clip", true},
+                       {"row", "integer", "row index from clip_effects", true},
+                       {"enabled", "boolean", "true to enable, false to bypass", true}});
 
     tools << toolSpec("audio_fade",
                       "Set an audio clip's fade in and/or fade out length, using Kdenlive's own fadein/"

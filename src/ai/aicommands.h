@@ -11,6 +11,7 @@ SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
 
 #include <memory>
 
+class EffectItemModel;
 class KdenliveDoc;
 class ProjectItemModel;
 class TimelineItemModel;
@@ -58,6 +59,9 @@ private:
     // the same way. Required: false when neither field is present.
     static bool resolveFrames(const QJsonObject &command, const QString &frameField, const QString &secondsField, int &value, QString &error);
 
+    // The effect a command names by clip_id + row (the row in clip_effects).
+    static std::shared_ptr<EffectItemModel> effectAt(const QJsonObject &command, int &clipId, QString &error);
+
     // Per-tool handlers. Each returns true/fills result on success, or
     // returns false/fills error on failure, exactly like execute() itself —
     // execute() is just the dispatch table.
@@ -85,6 +89,10 @@ private:
     static bool cmdEffectAdd(const QJsonObject &command, QJsonObject &result, QString &error);
     static bool cmdClipEffects(const QJsonObject &command, QJsonObject &result, QString &error);
     static bool cmdEffectRemove(const QJsonObject &command, QJsonObject &result, QString &error);
+    static bool cmdEffectParams(const QJsonObject &command, QJsonObject &result, QString &error);
+    static bool cmdEffectSet(const QJsonObject &command, QJsonObject &result, QString &error);
+    static bool cmdEffectKeyframes(const QJsonObject &command, QJsonObject &result, QString &error);
+    static bool cmdEffectEnable(const QJsonObject &command, QJsonObject &result, QString &error);
     static bool cmdAudioFade(const QJsonObject &command, QJsonObject &result, QString &error);
     static bool cmdClipVolume(const QJsonObject &command, QJsonObject &result, QString &error);
 
