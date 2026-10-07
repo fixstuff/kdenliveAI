@@ -165,6 +165,30 @@ public:
      */
     static bool isKdenliveProjectFile(const QUrl url);
 
+    /** @brief Decisions for a caller that cannot answer dialogs (the MCP server).
+     *  While one is set, opening or creating a project shows no modal prompt:
+     *  each place that would ask takes the decision recorded here instead, and
+     *  what it would have asked about is added to @c notAsked. */
+    struct Unattended
+    {
+        enum class Autosave { Ignore, Recover };
+        /** Recover applies only to the autosave of @c target; any other (such as
+         *  the blank project a failed open falls back to) is left untouched */
+        Autosave autosave{Autosave::Ignore};
+        QUrl target;
+        /** Missing media: true opens with placeholders, false refuses the open */
+        bool placeholders{false};
+        QStringList notAsked;
+    };
+    /** @brief Set (or clear, with nullptr) the unattended decisions; not owned */
+    void setUnattended(Unattended *unattended) { m_unattended = unattended; }
+    Unattended *unattended() const { return m_unattended; }
+    /** @brief Autosave files newer than @p url that opening it would offer to recover.
+     *  Looks without taking their locks, so nothing is removed. */
+    static QStringList pendingAutosaves(const QUrl &url, bool newFile = false);
+    /** @brief The file name an unsaved new project's autosave belongs to */
+    static QUrl untitledUrl();
+
 public Q_SLOTS:
     void newFile(QString profileName, bool showProjectSettings = true);
     void newFile(bool showProjectSettings = true);
@@ -285,6 +309,7 @@ private:
     QUrl m_startUrl;
     QStringList m_loadClipsOnOpen;
     QMap<QString, QString> m_replacementPattern;
+    Unattended *m_unattended{nullptr};
 
     QAction *m_fileRevert;
     KRecentFilesAction *m_recentFilesAction;

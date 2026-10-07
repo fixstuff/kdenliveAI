@@ -58,6 +58,7 @@ SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLocale>
+#include <QLockFile>
 #include <QMimeDatabase>
 #include <QMimeType>
 #include <QProgressDialog>
@@ -167,7 +168,7 @@ void ProjectManager::newFile(bool showProjectSettings)
 
 void ProjectManager::newFile(QString profileName, bool showProjectSettings)
 {
-    QUrl startFile = QUrl::fromLocalFile(KdenliveSettings::defaultprojectfolder() + QStringLiteral("/_untitled.kdenlive"));
+    QUrl startFile = untitledUrl();
     Q_EMIT pCore->GUISetupDone();
     if (checkForBackupFile(startFile, true)) {
         return;
@@ -718,15 +719,61 @@ void ProjectManager::openLastFile()
     }
 }
 
+QUrl ProjectManager::untitledUrl()
+{
+    return QUrl::fromLocalFile(KdenliveSettings::defaultprojectfolder() + QStringLiteral("/_untitled.kdenlive"));
+}
+
+// The url Kdenlive's autosave of a project is registered under.
+static QUrl autosaveUrlFor(const QUrl &url, bool newFile)
+{
+    if (newFile) {
+        return url;
+    }
+    const QString projectId = QCryptographicHash::hash(url.fileName().toUtf8(), QCryptographicHash::Md5).toHex();
+    return QUrl::fromLocalFile(QFileInfo(url.toLocalFile()).absoluteDir().absoluteFilePath(projectId + QStringLiteral(".kdenlive")));
+}
+
+QStringList ProjectManager::pendingAutosaves(const QUrl &url, bool newFile)
+{
+    QStringList pending;
+    const QFileInfo sourceInfo(url.toLocalFile());
+    const QDateTime sourceTime = sourceInfo.exists() ? sourceInfo.lastModified() : QDateTime();
+    // staleFiles() returns unopened objects. Only open() takes the lock, and
+    // only a locked object erases its file when deleted, so looking at the
+    // name and date and deleting the object without opening it removes nothing.
+    const QList<KAutoSaveFile *> staleFiles = KAutoSaveFile::staleFiles(autosaveUrlFor(url, newFile));
+    for (KAutoSaveFile *stale : staleFiles) {
+        // checkForBackupFile only offers an autosave no running Kdenlive holds
+        // (this one's own live autosave included). It finds out by taking the
+        // KAutoSaveFile lock, which makes the file its own; ask the lock file
+        // (<autosave>.lock, a QLockFile) directly instead. A lock left by a
+        // dead process counts as free, as it does there.
+        QLockFile lock(stale->fileName() + QStringLiteral(".lock"));
+        const bool orphaned = lock.tryLock(0);
+        if (orphaned) {
+            lock.unlock();
+        }
+        if (orphaned && (!sourceTime.isValid() || QFileInfo(stale->fileName()).lastModified() > sourceTime)) {
+            pending << stale->fileName();
+        }
+        delete stale;
+    }
+    return pending;
+}
+
 // fix mantis#3160 separate check from openFile() so we can call it from newFile()
 // to find autosaved files (in ~/.local/share/stalefiles/kdenlive) and recover it
 bool ProjectManager::checkForBackupFile(const QUrl &url, bool newFile)
 {
+    // Unattended, recover only when asked to for this very file; otherwise
+    // leave every autosave exactly as it is (no prompt, nothing removed), so
+    // a person can still recover it later.
+    if (m_unattended && !(m_unattended->autosave == Unattended::Autosave::Recover && url == m_unattended->target)) {
+        return false;
+    }
     // Check for autosave file that belong to the url we passed in.
-    const QString projectId = QCryptographicHash::hash(url.fileName().toUtf8(), QCryptographicHash::Md5).toHex();
-    QUrl autosaveUrl =
-        newFile ? url : QUrl::fromLocalFile(QFileInfo(url.toLocalFile()).absoluteDir().absoluteFilePath(projectId + QStringLiteral(".kdenlive")));
-    QList<KAutoSaveFile *> staleFiles = KAutoSaveFile::staleFiles(autosaveUrl);
+    QList<KAutoSaveFile *> staleFiles = KAutoSaveFile::staleFiles(autosaveUrlFor(url, newFile));
     QFileInfo sourceInfo(url.toLocalFile());
     QDateTime sourceTime;
     if (sourceInfo.exists()) {
@@ -749,7 +796,8 @@ bool ProjectManager::checkForBackupFile(const QUrl &url, bool newFile)
 
     if (orphanedFile) {
         Q_EMIT pCore->GUISetupDone();
-        if (KMessageBox::questionTwoActions(nullptr, i18n("Auto-saved file exists. Do you want to recover now?"), i18n("File Recovery"),
+        if (m_unattended ||
+            KMessageBox::questionTwoActions(nullptr, i18n("Auto-saved file exists. Do you want to recover now?"), i18n("File Recovery"),
                                             KGuiItem(i18n("Recover")), KGuiItem(i18n("Do not recover"))) == KMessageBox::PrimaryAction) {
             doOpenFile(url, orphanedFile);
             return true;
@@ -816,7 +864,10 @@ void ProjectManager::openFile(const QUrl &url)
         }
     }
 
-    if ((m_project != nullptr) && m_project->url() == url) {
+    // Unattended (the MCP server), opening the file already open loads it
+    // again from disk: that is what "discard the changes" and "recover its
+    // autosave" ask for, and a silent no-op would report them done.
+    if ((m_project != nullptr) && m_project->url() == url && !m_unattended) {
         return;
     }
     if (!closeCurrentDocument()) {
@@ -883,7 +934,10 @@ void ProjectManager::doOpenFile(const QUrl &url, KAutoSaveFile *stale, bool isBa
 
     KdenliveDoc *doc = nullptr;
     if (!openResult.isSuccessful() && !openResult.isAborted()) {
-        if (!isBackup) {
+        if (m_unattended) {
+            // No "open a backup instead?" prompt: report it and fall back to a blank project.
+            m_unattended->notAsked << i18n("Cannot open the project file. Error:\n%1", openResult.getError());
+        } else if (!isBackup) {
             KMessageBox::ButtonCode answer = KMessageBox::warningTwoActionsCancel(
                 pCore->window(), i18n("Cannot open the project file. Error:\n%1\nDo you want to open a backup file?", openResult.getError()),
                 i18n("Error opening file"), KGuiItem(i18n("Open Backup")), KGuiItem(i18n("Recover")));

@@ -90,7 +90,7 @@ JSON Schema. The set, in workflow order:
 |---|---|
 | `status` | version, whether a project is open, fps/resolution |
 | `capabilities` | this table, as a live schema list |
-| `project_new`, `project_open`, `project_save`, `project_info` | project life cycle. `project_new` takes optional `width`/`height`/`fps` (builds a simplified custom profile — square pixels, progressive, Rec.709 — see Limitations; NTSC rates such as 29.97 get their exact N×1000/1001 fraction) or an exact profile id. `project_new` and `project_open` refuse while the open project has unsaved changes — save first, or pass `discard_changes: true` — because Kdenlive would otherwise stop on its modal "Save changes?" box. `project_open` refuses a media file (that is `bin_add`'s job). `project_save` without a path uses the project's existing file; with a path it creates or overwrites, subtitle files (`<project>.ass`) included, with no overwrite prompt |
+| `project_new`, `project_open`, `project_save`, `project_info` | project life cycle. `project_new` takes optional `width`/`height`/`fps` (builds a simplified custom profile — square pixels, progressive, Rec.709 — see Limitations; NTSC rates such as 29.97 get their exact N×1000/1001 fraction) or an exact profile id. `project_new` and `project_open` refuse while the open project has unsaved changes — save first, or pass `discard_changes: true` — because Kdenlive would otherwise stop on its modal "Save changes?" box. `project_open` refuses a media file (that is `bin_add`'s job). Neither shows a recovery or missing-media prompt: see No prompts below for `autosave` and `missing_media`. `project_save` without a path uses the project's existing file; with a path it creates or overwrites, subtitle files (`<project>.ass`) included, with no overwrite prompt |
 | `bin_add`, `bin_list`, `bin_add_color`, `bin_add_title` | the project bin. `bin_add` checks every path before adding any, adds them as one undo step, and waits for each clip to finish analysis, bounded by `timeout_ms`. `bin_list` includes the timeline itself as a `sequence` clip, as Kdenlive's bin does |
 | `timeline_list` | every track (id, `name` = the positional tag such as V1/A2, `label` = the track's own name, audio/video, locked) with its clips (id, bin id, position, in, out, duration, name), plus compositions (with the `a_track` each blends against: a track id, `"background"`, or null for automatic) and guides |
 | `track_add` | add an audio or video track; its `name` comes back as `label` in `timeline_list` |
@@ -125,6 +125,49 @@ of them pump Kdenlive's event loop while they wait (opening a project,
 waiting for clip analysis); a request arriving meanwhile, on any
 connection, waits its turn rather than running inside the one in flight.
 Parallel tool calls are therefore safe, and simply queue.
+
+### No prompts
+
+Nothing can click a Kdenlive dialog, and since commands run one at a time a
+dialog left waiting would stall every later command. So no command opens
+one. Where Kdenlive would ask, the command refuses with what it would have
+asked, changes nothing, and takes the answer as an argument:
+
+- **A newer auto-save** (a crash, or a killed instance, left unsaved work):
+  `project_open` refuses, naming the auto-save file, until
+  `autosave: "recover"` (open the auto-save) or `"ignore"` (open the saved
+  file). `project_new` does the same for the unsaved new project's auto-save
+  and offers only `"ignore"`: a recovered project is not the empty one
+  `project_new` promises, so recovering it is left to Kdenlive itself.
+  "ignore" never removes the auto-save (Kdenlive's own "Do not recover"
+  deletes it); the result lists it in `autosave_files` so a person can still
+  recover it. Looking for an auto-save never takes its lock, which is what
+  would delete it, and skips one a running Kdenlive holds (this one's own
+  live auto-save included).
+- **Missing media** (a moved clip, font or image): `project_open` refuses,
+  listing what is missing, until `missing_media: "placeholder"`, which does
+  what the dialog's "Use placeholders" button does (missing proxies are
+  dropped, as with its "Recreate missing proxies" box left unchecked).
+  `"recover"` when there is no such auto-save is an error, not a quiet open
+  of the saved file. On recover, the missing-media check reads the auto-save,
+  since that is what opens.
+- **Anything else on the way** (a corrupt file's "open a backup?", an
+  unusable project folder) is not asked; it comes back in the error, or in
+  `warnings` when the open went ahead. As a backstop for the many places
+  Kdenlive's loader can still ask (the document validator alone has a
+  dozen: a project too new for this Kdenlive, a missing locale, GPU effects
+  to convert…), any modal question that appears while a project command runs
+  is answered Cancel and quoted in the error or `warnings`. On the open path
+  Cancel is always the answer that changes nothing. A failed open leaves a
+  blank project, as it does in Kdenlive.
+- **A running task** (an asset-panel mask job) keeps Kdenlive from closing
+  the project, so `project_new`/`project_open` refuse until it ends.
+- **A dialog already showing** (for example the startup recovery prompt):
+  every tool except `capabilities` refuses and quotes the dialog, instead of
+  running inside its event loop.
+
+`project_open` of the project already open loads it again from disk, so
+`discard_changes` really discards and `autosave: "recover"` really recovers.
 
 ### Undoing
 
@@ -189,20 +232,12 @@ is currently undone, so a build pass gone wrong can be walked back precisely.
   to itself is what Kdenlive's document checker flags on open, and that
   check opens a modal dialog. So the default font is the system UI font as
   it resolves, and a `style.font` that is not installed is refused.
-- **`project_open` still blocks on Kdenlive's "missing items" dialog** when
-  the project references something that is not there (a moved media file,
-  a missing font or image). Nothing can click it, so the call times out and
-  the project does not open — and because commands run one at a time,
-  every later command waits behind it until a person answers the dialog.
-  The same holds for Kdenlive's crash-recovery prompt ("Auto-saved file
-  exists"), which appears when a project is opened after a crash left a
-  newer auto-save. A pre-check for that one is deliberately not attempted:
-  `KAutoSaveFile` deletes the auto-save file when the object is destroyed,
-  so probing for it risks destroying the recovery data. Making the open
-  non-interactive means changing Kdenlive's own loader
-  (`src/doc/kdenlivedoc.cpp` decides between the dialog and a log-only
-  path; `ProjectManager::checkForBackupFile` asks about recovery), which is
-  outside `src/ai/`.
+- **A prompt Kdenlive shows on its own is still a person's to answer.** At
+  startup, after a crash, Kdenlive asks whether to recover the unsaved
+  project's auto-save before any tool can run; the server already listens,
+  and every tool call is refused with that dialog's text (see No prompts
+  above) until someone answers it. The QML "crashed on last start" splash
+  is the same kind of startup prompt.
 - **No settings-dialog page yet** for `ai/mcp_enabled` / `ai/mcp_port` (see
   Settings and flags above) — change them by editing the config file or
   with the launch flags.
@@ -228,3 +263,14 @@ is currently undone, so a build pass gone wrong can be walked back precisely.
 - `tests/mcp/run_headless.sh WORKDIR` — the only way to run it: against
   the installed build, fully headless (private D-Bus, virtual X, no
   Wayland, private config). Install first with `ninja -C build install`.
+- `tests/mcp/recovery.py`, run by `tests/mcp/run_recovery.sh WORKDIR` — No
+  prompts, end to end: several instances on one profile (ports 8411–8414),
+  one killed with -9 while its auto-save is live; checks every refusal
+  leaves the auto-save byte for byte, that recover brings the unsaved edit
+  back, missing media refused and then opened with placeholders, an
+  instance's own live auto-save not mistaken for an orphan, and the startup
+  recovery prompt quoted by the next instance's tools
+- `ProjectManager::Unattended` (`src/project/projectmanager.h`) — the
+  decisions a project command records for Kdenlive's own loader while it
+  runs; read in `ProjectManager::checkForBackupFile`/`doOpenFile`/`openFile`
+  and `KdenliveDoc::Open`

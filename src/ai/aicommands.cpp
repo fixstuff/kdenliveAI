@@ -15,7 +15,9 @@ SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
 #include "core.h"
 #include "definitions.h"
 #include "doc/docundostack.hpp"
+#include "doc/documentchecker.h"
 #include "doc/kdenlivedoc.h"
+#include "mainwindow.h"
 #include "effects/effectsrepository.hpp"
 #include "effects/effectstack/model/abstracteffectitem.hpp"
 #include "effects/effectstack/model/effectitemmodel.hpp"
@@ -40,6 +42,7 @@ SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
 
 #include <mlt++/Mlt.h>
 
+#include <QApplication>
 #include <QBuffer>
 #include <QCoreApplication>
 #include <QElapsedTimer>
@@ -48,11 +51,16 @@ SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
 #include <QFont>
 #include <QFontDatabase>
 #include <QFontInfo>
+#include <QDialog>
+#include <QDomDocument>
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QLabel>
 #include <QProcess>
+#include <QProgressDialog>
 #include <QSet>
 #include <QTemporaryFile>
+#include <QTimer>
 #include <QUuid>
 
 #include <cmath>
@@ -186,6 +194,12 @@ bool setParameterUndoable(const std::shared_ptr<AssetParameterModel> &model, con
 // (the project is marked unmodified first, so the box never opens).
 bool mayReplaceProject(const QJsonObject &command, QString &error)
 {
+    // Kdenlive will not close a project while an asset panel task (a mask,
+    // for instance) runs; the open or new would quietly not happen.
+    if (pCore->window() && pCore->window()->hasRunningTask()) {
+        error = QStringLiteral("a running task keeps the project open; wait for it to finish, then retry. Nothing was changed.");
+        return false;
+    }
     KdenliveDoc *doc = pCore->currentDoc();
     if (!doc || !doc->isModified()) {
         return true;
@@ -197,6 +211,98 @@ bool mayReplaceProject(const QJsonObject &command, QString &error)
     doc->setModified(false);
     return true;
 }
+
+// Kdenlive asks "Auto-saved file exists. Do you want to recover now?" in a
+// modal box when the project being opened (or the blank one being created)
+// has a newer autosave — after a crash, or after an instance was killed —
+// and answering "Do not recover" deletes it. Nothing can click that box, and
+// the one command queue waits on it. So an autosave is reported and the
+// caller decides: "recover" opens the autosave, "ignore" opens the saved file
+// and leaves the autosave untouched for a person to recover later. Looking
+// for it takes no lock and removes nothing.
+bool checkAutosave(const QJsonObject &command, const QUrl &url, bool newFile, bool recoverAllowed, ProjectManager::Unattended &unattended,
+                   QJsonObject &result, QString &error)
+{
+    const QString choice = command.value(QStringLiteral("autosave")).toString();
+    if (!choice.isEmpty() && choice != QLatin1String("ignore") && !(recoverAllowed && choice == QLatin1String("recover"))) {
+        error = recoverAllowed ? QStringLiteral("autosave must be \"recover\" or \"ignore\"")
+                               : QStringLiteral("autosave must be \"ignore\" here (recover an unsaved project from Kdenlive itself)");
+        return false;
+    }
+    const QStringList pending = ProjectManager::pendingAutosaves(url, newFile);
+    if (pending.isEmpty() && choice == QLatin1String("recover")) {
+        // Only an autosave no running Kdenlive holds can be recovered (an
+        // open project's own is discarded with it, as Kdenlive does).
+        error = QStringLiteral("%1 has no autosave newer than the saved file to recover. Nothing was changed.").arg(url.toLocalFile());
+        return false;
+    }
+    if (!pending.isEmpty()) {
+        if (choice.isEmpty()) {
+            error = QStringLiteral("%1 has an autosave newer than the saved file (%2). Pass autosave: %3\"ignore\" to "
+                                   "open the saved file and leave the autosave for later. Nothing was changed.")
+                        .arg(newFile ? QStringLiteral("the unsaved new project") : url.toLocalFile(), pending.join(QStringLiteral(", ")),
+                             recoverAllowed ? QStringLiteral("\"recover\" to open the autosave, or ") : QString());
+            return false;
+        }
+        result[QStringLiteral("autosave_files")] = QJsonArray::fromStringList(pending);
+        result[QStringLiteral("autosave")] = choice;
+    }
+    unattended.target = url;
+    unattended.autosave = choice == QLatin1String("recover") ? ProjectManager::Unattended::Autosave::Recover : ProjectManager::Unattended::Autosave::Ignore;
+    return true;
+}
+
+// A modal dialog's title and the text it shows, for an error or a warning.
+QString dialogText(QWidget *modal)
+{
+    QStringList text;
+    const QList<QLabel *> labels = modal->findChildren<QLabel *>();
+    for (QLabel *label : labels) {
+        if (label->isVisible() && !label->text().trimmed().isEmpty()) {
+            text << label->text().trimmed();
+        }
+    }
+    return QStringLiteral("\"%1\"%2").arg(modal->windowTitle(), text.isEmpty() ? QString() : QStringLiteral(" — ") + text.join(QStringLiteral(" ")));
+}
+
+// While a project command runs, every Kdenlive prompt on the way takes the
+// recorded decision instead of opening a modal box (see ProjectManager::Unattended).
+// The places that ask are many (the document validator alone has a dozen),
+// so as a backstop any modal question that still appears is answered with
+// Cancel (rejected) from inside its own event loop and reported. On the
+// open path Cancel is the answer that changes nothing: don't convert, don't
+// overwrite, don't open a backup. The one destructive answer, "Do not
+// recover" an autosave, is never asked unattended (checkForBackupFile).
+// The loading progress box is not a question and is left alone.
+class UnattendedScope
+{
+public:
+    UnattendedScope(ProjectManager *pm, ProjectManager::Unattended &state)
+        : m_pm(pm)
+        , m_state(state)
+    {
+        m_pm->setUnattended(&state);
+        m_backstop.setInterval(50);
+        QObject::connect(&m_backstop, &QTimer::timeout, [this]() { answerPrompt(); });
+        m_backstop.start();
+    }
+    ~UnattendedScope() { m_pm->setUnattended(nullptr); }
+
+private:
+    void answerPrompt()
+    {
+        auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+        if (!dialog || qobject_cast<QProgressDialog *>(dialog) || !dialog->isVisible()) {
+            return;
+        }
+        m_state.notAsked << QStringLiteral("Kdenlive asked %1; answered Cancel").arg(dialogText(dialog));
+        dialog->reject();
+    }
+
+    ProjectManager *m_pm;
+    ProjectManager::Unattended &m_state;
+    QTimer m_backstop;
+};
 
 bool hasParameter(const std::shared_ptr<AssetParameterModel> &model, const QString &name)
 {
@@ -366,6 +472,18 @@ bool AiCommands::execute(const QJsonObject &command, QJsonObject &result, QStrin
         return true;
     }
 
+    // A Kdenlive dialog is waiting for a person (at startup Kdenlive can ask
+    // to recover an autosave while this server already listens). A command
+    // would run inside that dialog's event loop, against a project that is
+    // half set up, and could not see the answer it is waiting for. Name the
+    // dialog and refuse instead.
+    if (QWidget *modal = QApplication::activeModalWidget()) {
+        error = QStringLiteral("Kdenlive is showing a dialog that needs a person to answer it: %1. Answer it in the Kdenlive "
+                               "window, then retry.")
+                    .arg(dialogText(modal));
+        return false;
+    }
+
     // A batch runs every command in order on the SAME GUI-thread call, so a
     // real assembly pass (dozens of edits) is one round trip, not one HTTP
     // request per edit.
@@ -500,6 +618,13 @@ bool AiCommands::cmdProjectNew(const QJsonObject &command, QJsonObject &result, 
         error = QStringLiteral("unknown profile: ") + profile;
         return false;
     }
+    // A new project checks for the autosave of an unsaved one. Recovering
+    // it is not what project_new promises (an empty project), so only
+    // "ignore" is offered here.
+    ProjectManager::Unattended unattended;
+    if (!checkAutosave(command, ProjectManager::untitledUrl(), true, false, unattended, result, error)) {
+        return false;
+    }
     if (!mayReplaceProject(command, error)) {
         return false;
     }
@@ -571,13 +696,16 @@ bool AiCommands::cmdProjectNew(const QJsonObject &command, QJsonObject &result, 
         }
         return true;
     };
-    attemptNewFile();
-    if (!binIsEmpty()) {
-        QElapsedTimer retryTimer;
-        retryTimer.start();
-        while (!binIsEmpty() && retryTimer.elapsed() < 5000) {
-            QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
-            attemptNewFile();
+    {
+        UnattendedScope scope(pm, unattended);
+        attemptNewFile();
+        if (!binIsEmpty()) {
+            QElapsedTimer retryTimer;
+            retryTimer.start();
+            while (!binIsEmpty() && retryTimer.elapsed() < 5000) {
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
+                attemptNewFile();
+            }
         }
     }
     if (!pCore->currentDoc()) {
@@ -642,6 +770,42 @@ bool AiCommands::cmdProjectOpen(const QJsonObject &command, QJsonObject &result,
         error = QStringLiteral("not a Kdenlive project: %1 (to use a media file, bin_add it)").arg(path);
         return false;
     }
+    ProjectManager::Unattended unattended;
+    if (!checkAutosave(command, url, false, true, unattended, result, error)) {
+        return false;
+    }
+    // Missing media opens Kdenlive's modal "resolve missing items" dialog.
+    // Look first, on a private copy of the file, so a refusal leaves the open
+    // project as it was; the same decision is also enforced inside the open.
+    const QString missingMedia = command.value(QStringLiteral("missing_media")).toString();
+    if (!missingMedia.isEmpty() && missingMedia != QLatin1String("placeholder")) {
+        error = QStringLiteral("missing_media must be \"placeholder\"");
+        return false;
+    }
+    unattended.placeholders = missingMedia == QLatin1String("placeholder");
+    if (!unattended.placeholders) {
+        // Check what will really be opened: on recover that is the autosave
+        // (the first pending one, the one checkForBackupFile picks), which can
+        // reference media the saved file never had.
+        const QStringList autosaves = result.value(QStringLiteral("autosave_files")).toVariant().toStringList();
+        const QString opened =
+            unattended.autosave == ProjectManager::Unattended::Autosave::Recover && !autosaves.isEmpty() ? autosaves.first() : url.toLocalFile();
+        QFile file(opened);
+        QDomDocument dom;
+        if (file.open(QIODevice::ReadOnly) && dom.setContent(&file)) {
+            DocumentChecker checker(QUrl::fromLocalFile(opened), dom);
+            const bool problems = checker.hasErrorInProject();
+            // hasErrorInProject() puts up the modal "Loading Project" box;
+            // nothing else takes it down when the open is refused here.
+            Q_EMIT pCore->loadingMessageHide();
+            if (problems && checker.needsResolution()) {
+                error = QStringLiteral("%1 has missing items: %2. Pass missing_media: \"placeholder\" to open it with placeholders "
+                                       "for them (Kdenlive's \"Use placeholders\"). Nothing was changed.")
+                            .arg(path, checker.describeProblems().join(QStringLiteral("; ")));
+                return false;
+            }
+        }
+    }
     if (!mayReplaceProject(command, error)) {
         return false;
     }
@@ -657,14 +821,23 @@ bool AiCommands::cmdProjectOpen(const QJsonObject &command, QJsonObject &result,
             QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
         }
     }
-    pCore->projectManager()->openFile(QUrl::fromLocalFile(QFileInfo(path).absoluteFilePath()));
+    {
+        UnattendedScope scope(pCore->projectManager(), unattended);
+        pCore->projectManager()->openFile(url);
+    }
     KdenliveDoc *doc = pCore->currentDoc();
     if (!doc || doc->url().toLocalFile() != QFileInfo(path).absoluteFilePath()) {
         error = QStringLiteral("failed to open project: ") + path;
+        if (!unattended.notAsked.isEmpty()) {
+            error += QStringLiteral(" — ") + unattended.notAsked.join(QStringLiteral("; "));
+        }
         return false;
     }
     result[QStringLiteral("url")] = doc->url().toLocalFile();
     result[QStringLiteral("fps")] = pCore->getCurrentFps();
+    if (!unattended.notAsked.isEmpty()) {
+        result[QStringLiteral("warnings")] = QJsonArray::fromStringList(unattended.notAsked);
+    }
     return true;
 }
 
@@ -2209,13 +2382,22 @@ QJsonArray AiCommands::toolSpecs()
          {"height", "integer", "profile height in pixels"},
          {"fps", "number", "profile frame rate"},
          {"profile", "string", "an exact Kdenlive profile id, alternative to width/height/fps"},
-         {"discard_changes", "boolean", "drop the open project's unsaved changes; without it, unsaved changes are an error"}});
+         {"discard_changes", "boolean", "drop the open project's unsaved changes; without it, unsaved changes are an error"},
+         {"autosave", "string", "\"ignore\": go ahead although an unsaved project's autosave exists, leaving it "
+                                "untouched; without it, such an autosave is an error"}});
 
     tools << toolSpec("project_open",
                       "Open a .kdenlive project file. Refuses a media file (use bin_add) and, unless "
-                      "discard_changes is true, refuses while the open project has unsaved changes.",
+                      "discard_changes is true, refuses while the open project has unsaved changes. Never shows a "
+                      "prompt: a newer autosave or missing media is an error naming them (nothing changed) until "
+                      "autosave / missing_media says what to do; any other question Kdenlive asks on the way is "
+                      "answered Cancel and comes back in the error or as warnings.",
                       {{"path", "string", "path to the .kdenlive file", true},
-                       {"discard_changes", "boolean", "drop the open project's unsaved changes"}});
+                       {"discard_changes", "boolean", "drop the open project's unsaved changes"},
+                       {"autosave", "string", "when a newer autosave exists: \"recover\" opens the autosave (an error when there "
+                                              "is none), \"ignore\" opens the saved file and leaves the autosave untouched"},
+                       {"missing_media", "string", "\"placeholder\": open with placeholders for missing clips (missing "
+                                                   "proxies are dropped), as Kdenlive's \"Use placeholders\" does"}});
 
     tools << toolSpec("project_save",
                       "Save the current project. Without a path, saves to the project's existing file "

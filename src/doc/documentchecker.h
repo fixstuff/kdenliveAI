@@ -54,6 +54,14 @@ public:
     static QString searchDirRecursively(const QDir &dir, const QString &matchHash, const QString &fullName);
 
     bool resolveProblemsWithGUI();
+    /** @brief Whether the problems found need a decision (anything but silent asset file fixes) */
+    bool needsResolution() const;
+    /** @brief Resolve without the dialog, as its "Use placeholders" button followed by OK does:
+     *  missing clips become placeholders, missing proxies are dropped (the dialog's "Recreate
+     *  missing proxies" box is unchecked by default), missing title fonts are left as they are. */
+    void resolveWithPlaceholders();
+    /** @brief One line per problem that needs a decision, for a caller that cannot show the dialog */
+    QStringList describeProblems() const;
     /** @brief Get a count of missing items in each category */
     QMap<DocumentChecker::MissingType, int> getCheckResults();
     /** @brief Check if a luma seems to be an internally generated MLT luma file  */
@@ -66,6 +74,9 @@ protected:
     static void removeAssetsById(QDomDocument &doc, const QString &tagName, const QStringList &idsToDelete);
 
 private:
+    /** @brief Apply the chosen status of each item to the document */
+    void applyResolution(const QList<DocumentResource> &items);
+
     QUrl m_url;
     QDomDocument m_doc;
     QString m_documentid;

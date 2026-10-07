@@ -817,10 +817,12 @@ def main():
         r.bad("error: bad clip id", f"unexpected exception: {e}")
 
     try:
+        # Track ids are the model's, and section 13 reloads the project from
+        # disk, so look the track up again rather than reuse video_track.
         tl = c.call("timeline_list")
-        row = next((cl for tr in tl["tracks"] if tr["id"] == video_track for cl in tr["clips"]), None)
+        track, row = next(((tr["id"], cl) for tr in tl["tracks"] if not tr["audio"] for cl in tr["clips"]), (None, None))
         if row:
-            c.call("clip_insert", {"bin_id": bin_ids.get("clip1", ""), "track_id": video_track, "position": row["position"]})
+            c.call("clip_insert", {"bin_id": row["bin_id"], "track_id": track, "position": row["position"]})
             r.bad("error: overlapping position", "expected a tool error, got success")
         else:
             r.bad("error: overlapping position", "no clip left on the video track to overlap")

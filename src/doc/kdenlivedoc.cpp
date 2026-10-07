@@ -22,6 +22,7 @@ SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
 #include "docundostack.hpp"
 #include "effects/effectsrepository.hpp"
 #include "kdenlivesettings.h"
+#include "project/projectmanager.h"
 #include "mainwindow.h"
 #include "mltcontroller/clipcontroller.h"
 #include "profiles/profilemodel.hpp"
@@ -250,9 +251,18 @@ DocOpenResult KdenliveDoc::Open(const QUrl &url, const QString &projectFolder, Q
     }
 
     DocumentChecker d(url, domDoc);
+    ProjectManager::Unattended *unattended = pCore->projectManager() ? pCore->projectManager()->unattended() : nullptr;
 
     if (d.hasErrorInProject()) {
-        if (pCore->window() == nullptr) {
+        if (unattended && d.needsResolution()) {
+            // No resolve dialog: open with placeholders, or refuse and say what is missing.
+            if (unattended->placeholders) {
+                d.resolveWithPlaceholders();
+            } else {
+                unattended->notAsked << d.describeProblems();
+                success = false;
+            }
+        } else if (pCore->window() == nullptr) {
             qInfo() << "DocumentChecker found some problems in the project:";
             for (const auto &item : d.resourceItems()) {
                 qInfo() << item;
@@ -285,7 +295,12 @@ DocOpenResult KdenliveDoc::Open(const QUrl &url, const QString &projectFolder, Q
             // Project folder is not writable
             doc->m_projectFolder = doc->m_url.toString(QUrl::RemoveFilename | QUrl::RemoveScheme);
             folder.setPath(doc->m_projectFolder);
-            if (folder.exists()) {
+            if (unattended) {
+                unattended->notAsked << (folder.exists() ? i18n("The project directory %1, could not be created.\nPlease make sure you have the "
+                                                                "required permissions.\nDefaulting to system folders",
+                                                                doc->m_projectFolder)
+                                                         : i18n("Document project folder is invalid, using system default folders"));
+            } else if (folder.exists()) {
                 KMessageBox::error(
                     parent,
                     i18n("The project directory %1, could not be created.\nPlease make sure you have the required permissions.\nDefaulting to system folders",

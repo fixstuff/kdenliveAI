@@ -98,22 +98,47 @@ const QMap<QString, QString> DocumentChecker::getAssetPairs() const
     return assetSearchPairs;
 }
 
-bool DocumentChecker::resolveProblemsWithGUI()
+bool DocumentChecker::needsResolution() const
 {
-    if (m_items.size() == 0) {
-        return true;
-    }
-
-    bool onlySilent = true;
     for (auto &item : std::as_const(m_items)) {
         if (item.status != MissingStatus::Fixed || item.type != MissingType::AssetFile) {
             // we don't need to warn about automatic asset file fixes
-            onlySilent = false;
-            break;
+            return true;
         }
     }
+    return false;
+}
 
-    if (onlySilent) {
+QStringList DocumentChecker::describeProblems() const
+{
+    QStringList lines;
+    for (auto &item : std::as_const(m_items)) {
+        if (item.status == MissingStatus::Fixed && item.type == MissingType::AssetFile) {
+            continue;
+        }
+        lines << QStringLiteral("%1 %2: %3")
+                     .arg(readableNameForMissingType(item.type), readableNameForMissingStatus(item.status).toLower(), item.originalFilePath);
+    }
+    return lines;
+}
+
+void DocumentChecker::resolveWithPlaceholders()
+{
+    QList<DocumentResource> items;
+    for (auto item : std::as_const(m_items)) {
+        if (item.type == MissingType::Proxy) {
+            item.status = MissingStatus::Remove;
+        } else if (item.type != MissingType::TitleFont && (item.status == MissingStatus::Missing || item.status == MissingStatus::MissingButProxy)) {
+            item.status = MissingStatus::Placeholder;
+        }
+        items << item;
+    }
+    applyResolution(items);
+}
+
+bool DocumentChecker::resolveProblemsWithGUI()
+{
+    if (!needsResolution()) {
         return true;
     }
     Q_EMIT pCore->GUISetupDone();
@@ -122,9 +147,12 @@ bool DocumentChecker::resolveProblemsWithGUI()
     if (d->exec() == QDialog::Rejected) {
         return false;
     }
+    applyResolution(d->getItems());
+    return true;
+}
 
-    QList<DocumentResource> items = d->getItems();
-
+void DocumentChecker::applyResolution(const QList<DocumentResource> &items)
+{
     QDomNodeList producers = m_doc.elementsByTagName(QStringLiteral("producer"));
     QDomNodeList chains = m_doc.elementsByTagName(QStringLiteral("chain"));
 
@@ -173,7 +201,6 @@ bool DocumentChecker::resolveProblemsWithGUI()
 
     // original doc was modified
     m_doc.documentElement().setAttribute(QStringLiteral("modified"), 1);
-    return true;
 }
 
 bool DocumentChecker::hasErrorInProject()
