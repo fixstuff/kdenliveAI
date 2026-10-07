@@ -599,8 +599,128 @@ def phase5(c, r, shots, out, media_dir):
     r.check(P + "a group survives save and reopen",
             0 in clips and 100 in clips and clips[0].get("grouped_with") == [clips[100]["id"]], json.dumps(clips)[:300])
 
+# ---------------------------------------------------------------------------
+# Phase 6: titles
+# ---------------------------------------------------------------------------
 
-PHASES = {"1": phase1, "2": phase2, "3": phase3, "4": phase4, "5": phase5}
+LEFT = "iw/3:ih:0:0"
+MID = "iw/3:ih:iw/3:0"
+RIGHT = "iw/3:ih:iw*2/3:0"
+TOP = "iw:ih/2:0:0"
+BOTTOM = "iw:ih/2:0:ih/2"
+
+
+def phase6(c, r, shots, out, media_dir):
+    P = "P6."
+    c.call("project_new", {"width": 640, "height": 360, "fps": 25, "discard_changes": True})
+    v = video_track(c)
+    slot = [0]
+
+    def show(items, **extra):
+        """Put a title on the timeline in its own slot; return (bin_id, frame to grab)."""
+        args = {"duration": 25, "items": items}
+        args.update(extra)
+        bin_id = c.call("bin_add_title", args)["bin_id"]
+        pos = slot[0] * 30
+        slot[0] += 1
+        c.call("clip_insert", {"bin_id": bin_id, "track_id": v, "position": pos})
+        return bin_id, pos + 5
+
+    word = {"type": "text", "text": "MMMM", "size": 60}
+    _, f = show([dict(word, h="left")])
+    l, m, rt = shots.at(f, LEFT), shots.at(f, MID), shots.at(f, RIGHT)
+    r.check(P + "h left: the text is in the left third", l > m + 5 and l > rt + 5 and rt < 20, f"{l:.0f} / {m:.0f} / {rt:.0f}")
+    _, f = show([dict(word, h="right")])
+    l, m, rt = shots.at(f, LEFT), shots.at(f, MID), shots.at(f, RIGHT)
+    r.check(P + "h right: the text is in the right third", rt > m + 5 and rt > l + 5 and l < 20, f"{l:.0f} / {m:.0f} / {rt:.0f}")
+    _, f = show([dict(word)])
+    l, m, rt = shots.at(f, LEFT), shots.at(f, MID), shots.at(f, RIGHT)
+    r.check(P + "default: centred, and evenly (left ~ right)", m > l + 5 and m > rt + 5 and abs(l - rt) < 4, f"{l:.0f} / {m:.0f} / {rt:.0f}")
+    _, f = show([dict(word, v="top")])
+    t, b = shots.at(f, TOP), shots.at(f, BOTTOM)
+    r.check(P + "v top", t > b + 5 and b < 20, f"{t:.0f} / {b:.0f}")
+    _, f = show([dict(word, v="bottom")])
+    t, b = shots.at(f, TOP), shots.at(f, BOTTOM)
+    r.check(P + "v bottom", b > t + 5 and t < 20, f"{t:.0f} / {b:.0f}")
+
+    # Alignment inside a multi-line box: a long line and a short one. With
+    # align right, the short line sits under the long line's right end.
+    two = {"type": "text", "text": "MMMMMMMM\nMM", "size": 50, "x": 40, "y": 100}
+    _, f = show([dict(two, align="left")])
+    bl, br = shots.at(f, "iw/2:ih/4:0:ih*2/4"), shots.at(f, "iw/2:ih/4:iw/2:ih*2/4")
+    _, f = show([dict(two, align="right")])
+    rl, rr = shots.at(f, "iw/2:ih/4:0:ih*2/4"), shots.at(f, "iw/2:ih/4:iw/2:ih*2/4")
+    r.check(P + "align right moves the short second line right", rr > br + 3 and rl < bl - 3, f"left-aligned {bl:.0f}/{br:.0f}, right-aligned {rl:.0f}/{rr:.0f}")
+
+    _, f = show([dict(word, weight="normal")])
+    normal = shots.at(f, MID)
+    _, f = show([dict(word, weight="bold")])
+    bold = shots.at(f, MID)
+    r.check(P + "bold is heavier than normal", bold > normal * 1.15, f"normal {normal:.1f}, bold {bold:.1f}")
+    # The weight scale is Qt 6's (400 normal). Proving a light weight needs a
+    # family with light faces; the default Noto Sans has none, so Ubuntu.
+    try:
+        _, f = show([dict(word, font="Ubuntu", weight=400)])
+        u_normal = shots.at(f, MID)
+        _, f = show([dict(word, font="Ubuntu", weight=100)])
+        u_thin = shots.at(f, MID)
+        r.check(P + "weight 100 is lighter than 400 (Qt 6 scale)", u_thin < u_normal * 0.92, f"thin {u_thin:.1f}, normal {u_normal:.1f}")
+    except ToolError as e:
+        r.ok(P + "weight 100 vs 400: skipped, the Ubuntu font is not installed", e.text[:80])
+
+    _, f = show([{"type": "rect", "x": 0, "y": 0, "width": 320, "height": 180, "color": "#ffffff"}])
+    q1, q4 = shots.at(f, "iw/2:ih/2:0:0"), shots.at(f, "iw/2:ih/2:iw/2:ih/2")
+    r.check(P + "a rect item fills its rectangle", q1 > 200 and q4 < 20, f"{q1:.0f} / {q4:.0f}")
+    _, f = show([dict(word, color="#000000")], background="#808080")
+    bg = shots.at(f, "iw:ih/6:0:0")
+    r.check(P + "background colour", 110 < bg < 140, f"luma {bg:.0f}")
+    _, f = show([dict(word, color="#202020", outline={"width": 6, "color": "#ffffff"})])
+    outlined = shots.at(f, MID)
+    _, f = show([dict(word, color="#202020")])
+    plain = shots.at(f, MID)
+    r.check(P + "an outline draws around the text", outlined > plain + 10, f"plain {plain:.0f}, outlined {outlined:.0f}")
+
+    img = out / "sq.png"
+    subprocess.run([FFMPEG, "-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=white:s=100x100:d=1", "-frames:v", "1", str(img)], check=True)
+    _, f = show([{"type": "image", "path": str(img), "x": 0, "y": 0, "width": 320, "height": 180}])
+    q1, q4 = shots.at(f, "iw/2:ih/2:0:0"), shots.at(f, "iw/2:ih/2:iw/2:ih/2")
+    r.check(P + "an image item, scaled to 320x180", q1 > 200 and q4 < 20, f"{q1:.0f} / {q4:.0f}")
+
+    bad = [
+        ("a bad colour", {"items": [dict(word, color="red")]}, "color must be"),
+        ("a bad align", {"items": [dict(word, align="middle")]}, "align must be"),
+        ("an unknown item type", {"items": [{"type": "circle"}]}, "item type must be"),
+        ("a rect without size", {"items": [{"type": "rect", "x": 0, "y": 0}]}, "needs x, y, width and height"),
+        ("a missing image", {"items": [{"type": "image", "path": "/nonexistent.png"}]}, "readable image"),
+        ("a font that is not installed", {"items": [dict(word, font="No Such Font 123")]}, "font not installed"),
+        ("a weight out of range", {"items": [dict(word, weight=1000)]}, "weight must be"),
+        ("nothing to show", {"items": []}, "give items"),
+    ]
+    count = len(c.call("bin_list")["clips"])
+    for label, args, needle in bad:
+        expect_error(r, P + "bin_add_title refuses " + label, lambda args=args: c.call("bin_add_title", dict(args, duration=25)), needle)
+    r.check(P + "refusals added nothing to the bin", len(c.call("bin_list")["clips"]) == count)
+
+    # -- title_get / title_update ---------------------------------------------
+    bin_id, f = show([dict(word, h="left")])
+    got = c.call("title_get", {"bin_id": bin_id})
+    r.check(P + "title_get returns the title document", "<kdenlivetitle" in got["xml"] and 'alignment="4"' in got["xml"] and got["duration"] == 25,
+            got["xml"][:200])
+    res = c.call("title_update", {"bin_id": bin_id, "items": [dict(word, h="right")], "duration": 40})
+    l, rt = shots.at(f, LEFT), shots.at(f, RIGHT)
+    r.check(P + "title_update: the timeline shows the new content", rt > l + 5, f"{l:.0f} / {rt:.0f}")
+    r.check(P + "title_update: the new length", res["duration"] == 40 and c.call("title_get", {"bin_id": bin_id})["duration"] == 40, json.dumps(res))
+    c.call("undo")
+    l, rt = shots.at(f, LEFT), shots.at(f, RIGHT)
+    r.check(P + "title_update is one undo step", l > rt + 5 and c.call("title_get", {"bin_id": bin_id})["duration"] == 25, f"{l:.0f} / {rt:.0f}")
+    color_bin = c.call("bin_add_color", {"color": "#ff0000", "duration": 10})["bin_id"]
+    expect_error(r, P + "title_update refuses a clip that is not a title", lambda: c.call("title_update", {"bin_id": color_bin, "items": [word]}), "not a title")
+    expect_error(r, P + "title_update refuses bad content, changing nothing",
+                 lambda: c.call("title_update", {"bin_id": bin_id, "items": [dict(word, color="nope")]}), "color must be")
+    r.check(P + "that refusal changed nothing", 'alignment="4"' in c.call("title_get", {"bin_id": bin_id})["xml"])
+
+
+PHASES = {"1": phase1, "2": phase2, "3": phase3, "4": phase4, "5": phase5, "6": phase6}
 
 
 def main():

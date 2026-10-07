@@ -95,6 +95,15 @@ MUTANTS = {
          "    if (!model->addMarker(GenTime(position, fps), comment)) {"),
         ("group-of-one", AI, "    if (ids.size() < 2) {", "    if (ids.size() < 1) {"),
     ],
+    "6": [
+        ("title-align-ignored", AI, "               .arg(alignment)\n", "               .arg(0)\n"),
+        ("title-box-width-zero", AI, "               .arg(boxWidth, 0, 'f', 2)\n", "               .arg(0.0, 0, 'f', 2)\n"),
+        ("title-centre-unmeasured", AI, "            x = (frame.width() - boxWidth) / 2;", "            x = frame.width() / 2;"),
+        ("title-update-not-undoable", AI, "    pCore->bin()->slotEditClipCommand(clip->clipId(), oldProps, newProps);",
+         "    pCore->bin()->slotEditClipCommand(clip->clipId(), newProps, newProps);"),
+        ("title-background-ignored", AI, "              .arg(background);", "              .arg(QStringLiteral(\"0,0,0,0\"));"),
+        ("title-rect-fill-ignored", AI, "               .arg(fill);", "               .arg(QStringLiteral(\"0,0,0,0\"));"),
+    ],
 }
 
 

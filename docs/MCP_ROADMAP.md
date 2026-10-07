@@ -41,7 +41,7 @@ Status: `todo` · `doing` · `done <commit>`.
 | 3 | Clip speed and reverse (3a, done); time remap = keyframed speed (3b, todo after phase 4) | 3a done |
 | 4 | Tracks: delete, mute, hide, lock, rename; report mute | done (see Log) |
 | 5 | Groups (group/ungroup) and clip markers | done (see Log) |
-| 6 | Titles: alignment, layout, multiple lines and styles | todo |
+| 6 | Titles: alignment, layout, multiple lines and styles | done (see Log) |
 | 7 | Bin: folders, delete, rename, clip properties, proxies | todo |
 | 8 | Project settings after creation; render options (range, custom params) | todo |
 | 9 | `otio_import` (OpenTimelineIO interchange, the external render path) | todo |
@@ -136,6 +136,8 @@ read off the pixels.
 ## Log
 
 Newest first. One line per landed step: what, commit, test result.
+
+- 2026-10-07 phase 6: bin_add_title with items (text: font/size/color/weight/italic/underline/align/spacing/outline/shadow, placed by x/y or h/v anchors; rect; image) + background; title_get; title_update (undoable, via Bin::slotEditClipCommand). Text measured with its font so centring is exact. Fixed: titles wrote font-weight 50 (a Qt 5 value; Qt 6 reads it as near-thinnest), now 400/700. features 176/176, e2e 86/86, mutants 6/6.
 
 - 2026-10-07 phase 5: clip_group/clip_ungroup (+ grouped_with in timeline_list), clip_marker_add/_list/_edit/_delete; guides and clip markers share one set of MarkerListModel helpers; guide_add takes a category. features 148/148, e2e 86/86, mutants 5/5.
 

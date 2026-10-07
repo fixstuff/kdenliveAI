@@ -15,6 +15,7 @@ class AssetParameterModel;
 class EffectItemModel;
 class KdenliveDoc;
 class MarkerListModel;
+class ProjectClip;
 class ProjectItemModel;
 class TimelineItemModel;
 
@@ -92,6 +93,10 @@ private:
     static bool cmdBinList(const QJsonObject &command, QJsonObject &result, QString &error);
     static bool cmdBinAddColor(const QJsonObject &command, QJsonObject &result, QString &error);
     static bool cmdBinAddTitle(const QJsonObject &command, QJsonObject &result, QString &error);
+    static bool cmdTitleGet(const QJsonObject &command, QJsonObject &result, QString &error);
+    static bool cmdTitleUpdate(const QJsonObject &command, QJsonObject &result, QString &error);
+    // The title clip a command names by bin_id.
+    static std::shared_ptr<ProjectClip> titleClip(const QJsonObject &command, QString &error);
 
     static bool cmdTimelineList(const QJsonObject &command, QJsonObject &result, QString &error);
     static bool cmdTrackAdd(const QJsonObject &command, QJsonObject &result, QString &error);

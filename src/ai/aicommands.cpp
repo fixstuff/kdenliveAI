@@ -859,6 +859,366 @@ bool buildAnimation(const std::shared_ptr<AssetParameterModel> &model, const QMo
     return true;
 }
 
+// ---------------------------------------------------------------------------
+// Titles: the kdenlivetitle XML that Kdenlive's title editor writes
+// (TitleDocument::xml) and MLT's kdenlivetitle producer renders. Text items
+// are measured here with the same font, so box-width/box-height — what the
+// producer aligns each line inside — are right, and a centred item really
+// sits in the middle of the frame.
+// ---------------------------------------------------------------------------
+
+// "#RRGGBB" / "#RRGGBBAA" (alpha last, as elsewhere in these tools) or
+// "r,g,b[,a]" -> the title format "r,g,b,a".
+bool titleColor(const QJsonValue &value, const QString &field, QString &out, QString &error)
+{
+    const QString text = value.toString().trimmed();
+    if (text.contains(QLatin1Char(','))) {
+        const QStringList parts = text.split(QLatin1Char(','));
+        bool ok = parts.size() == 3 || parts.size() == 4;
+        QStringList clean;
+        for (const QString &part : parts) {
+            bool partOk = false;
+            const int v = part.trimmed().toInt(&partOk);
+            ok = ok && partOk && v >= 0 && v <= 255;
+            clean << QString::number(v);
+        }
+        if (ok) {
+            if (clean.size() == 3) {
+                clean << QStringLiteral("255");
+            }
+            out = clean.join(QLatin1Char(','));
+            return true;
+        }
+    } else if (text.startsWith(QLatin1Char('#')) && (text.size() == 7 || text.size() == 9)) {
+        bool ok = true;
+        QList<int> c;
+        for (int i = 1; i < text.size(); i += 2) {
+            bool partOk = false;
+            c << text.mid(i, 2).toInt(&partOk, 16);
+            ok = ok && partOk;
+        }
+        if (ok) {
+            out = QStringLiteral("%1,%2,%3,%4").arg(c.at(0)).arg(c.at(1)).arg(c.at(2)).arg(c.size() == 4 ? c.at(3) : 255);
+            return true;
+        }
+    }
+    error = QStringLiteral("%1 must be \"#RRGGBB\", \"#RRGGBBAA\" or \"r,g,b[,a]\", got \"%2\"").arg(field, text);
+    return false;
+}
+
+QString xmlAttr(const QString &value)
+{
+    return value.toHtmlEscaped();
+}
+
+// One text item. Placement: x/y put the text box's top-left corner there;
+// without them the box is placed by h (left|center|right) and v
+// (top|center|bottom) with margin pixels from the frame's edge.
+bool titleTextItem(const QJsonObject &item, const QSize &frame, int z, QString &xml, QString &error)
+{
+    const QString text = item.value(QStringLiteral("text")).toString();
+    if (text.isEmpty()) {
+        error = QStringLiteral("a text item needs text");
+        return false;
+    }
+    QString family;
+    if (item.contains(QStringLiteral("font"))) {
+        family = item.value(QStringLiteral("font")).toString();
+        // The font must resolve to itself, the same test DocumentChecker
+        // applies on open (QFontInfo(QFont(name)).family() == name). One that
+        // does not makes every later project_open stop on the modal "missing
+        // items" dialog (seen 2026-10-01), so it is refused here.
+        const QString resolved = QFontInfo(QFont(family)).family();
+        if (resolved != family) {
+            error = QStringLiteral("font not installed: %1 (it would fall back to \"%2\")").arg(family, resolved);
+            return false;
+        }
+    } else {
+        family = QFontInfo(QFontDatabase::systemFont(QFontDatabase::GeneralFont)).family();
+    }
+    const int size = item.value(QStringLiteral("size")).toInt(64);
+    if (size < 4 || size > 2000) {
+        error = QStringLiteral("size must be from 4 to 2000 pixels");
+        return false;
+    }
+    // Qt 6 weights (QFont::Weight): 400 normal, 700 bold. Kdenlive built on
+    // Qt 6 writes these, and MLT's producer passes the number to QFont as is.
+    int weight = 400;
+    const QJsonValue w = item.value(QStringLiteral("weight"));
+    if (w.isString()) {
+        const QString name = w.toString();
+        if (name == QLatin1String("bold")) {
+            weight = 700;
+        } else if (name != QLatin1String("normal")) {
+            error = QStringLiteral("weight must be \"normal\", \"bold\" or a number from 100 to 900");
+            return false;
+        }
+    } else if (w.isDouble()) {
+        weight = w.toInt();
+        if (weight < 100 || weight > 900) {
+            error = QStringLiteral("weight must be \"normal\", \"bold\" or a number from 100 to 900");
+            return false;
+        }
+    }
+    const bool italic = item.value(QStringLiteral("italic")).toBool(false);
+    const bool underline = item.value(QStringLiteral("underline")).toBool(false);
+    QString color = QStringLiteral("255,255,255,255");
+    if (item.contains(QStringLiteral("color")) && !titleColor(item.value(QStringLiteral("color")), QStringLiteral("color"), color, error)) {
+        return false;
+    }
+    const QString align = item.value(QStringLiteral("align")).toString(QStringLiteral("center"));
+    int alignment = 0;
+    if (align == QLatin1String("left")) {
+        alignment = int(Qt::AlignLeft);
+    } else if (align == QLatin1String("center")) {
+        alignment = int(Qt::AlignHCenter);
+    } else if (align == QLatin1String("right")) {
+        alignment = int(Qt::AlignRight);
+    } else {
+        error = QStringLiteral("align must be left, center or right");
+        return false;
+    }
+    const int letterSpacing = item.value(QStringLiteral("letter_spacing")).toInt(0);
+    const int lineSpacing = item.value(QStringLiteral("line_spacing")).toInt(0);
+
+    QFont font(family);
+    font.setPixelSize(size);
+    font.setWeight(QFont::Weight(weight));
+    font.setItalic(italic);
+    font.setUnderline(underline);
+    font.setLetterSpacing(QFont::AbsoluteSpacing, letterSpacing);
+    const QFontMetricsF metrics(font);
+    const QStringList lines = text.split(QLatin1Char('\n'));
+    double boxWidth = 0;
+    for (const QString &line : lines) {
+        boxWidth = qMax(boxWidth, metrics.horizontalAdvance(line));
+    }
+    const double boxHeight = lines.size() * metrics.lineSpacing() + (lines.size() - 1) * lineSpacing;
+
+    double x = 0;
+    double y = 0;
+    if (item.contains(QStringLiteral("x")) || item.contains(QStringLiteral("y"))) {
+        x = item.value(QStringLiteral("x")).toDouble();
+        y = item.value(QStringLiteral("y")).toDouble();
+    } else {
+        const int margin = item.value(QStringLiteral("margin")).toInt(frame.height() / 12);
+        const QString h = item.value(QStringLiteral("h")).toString(QStringLiteral("center"));
+        const QString v = item.value(QStringLiteral("v")).toString(QStringLiteral("center"));
+        if (h == QLatin1String("left")) {
+            x = margin;
+        } else if (h == QLatin1String("center")) {
+            x = (frame.width() - boxWidth) / 2;
+        } else if (h == QLatin1String("right")) {
+            x = frame.width() - margin - boxWidth;
+        } else {
+            error = QStringLiteral("h must be left, center or right");
+            return false;
+        }
+        if (v == QLatin1String("top")) {
+            y = margin;
+        } else if (v == QLatin1String("center")) {
+            y = (frame.height() - boxHeight) / 2;
+        } else if (v == QLatin1String("bottom")) {
+            y = frame.height() - margin - boxHeight;
+        } else {
+            error = QStringLiteral("v must be top, center or bottom");
+            return false;
+        }
+    }
+
+    QString extra;
+    const QJsonObject outline = item.value(QStringLiteral("outline")).toObject();
+    if (!outline.isEmpty()) {
+        QString outlineColor = QStringLiteral("0,0,0,255");
+        if (outline.contains(QStringLiteral("color")) && !titleColor(outline.value(QStringLiteral("color")), QStringLiteral("outline.color"), outlineColor, error)) {
+            return false;
+        }
+        const double width = outline.value(QStringLiteral("width")).toDouble(3);
+        extra += QStringLiteral(" font-outline=\"%1\" font-outline-color=\"%2\"").arg(width).arg(outlineColor);
+    } else {
+        extra += QStringLiteral(" font-outline=\"0\" font-outline-color=\"0,0,0,255\"");
+    }
+    const QJsonObject shadow = item.value(QStringLiteral("shadow")).toObject();
+    if (!shadow.isEmpty()) {
+        QString shadowColor = QStringLiteral("0,0,0,180");
+        if (shadow.contains(QStringLiteral("color")) && !titleColor(shadow.value(QStringLiteral("color")), QStringLiteral("shadow.color"), shadowColor, error)) {
+            return false;
+        }
+        const QStringList c = shadowColor.split(QLatin1Char(','));
+        const QColor qc(c.at(0).toInt(), c.at(1).toInt(), c.at(2).toInt(), c.at(3).toInt());
+        // MyTextItem::shadowInfo: enabled;#AARRGGBB;blur;x;y
+        extra += QStringLiteral(" shadow=\"1;%1;%2;%3;%4\"")
+                     .arg(qc.name(QColor::HexArgb))
+                     .arg(shadow.value(QStringLiteral("blur")).toInt(3))
+                     .arg(shadow.value(QStringLiteral("x")).toInt(4))
+                     .arg(shadow.value(QStringLiteral("y")).toInt(4));
+    }
+    if (lineSpacing != 0) {
+        extra += QStringLiteral(" line-spacing=\"%1\"").arg(lineSpacing);
+    }
+    xml += QStringLiteral(" <item z-index=\"%1\" type=\"QGraphicsTextItem\">\n"
+                          "  <position x=\"%2\" y=\"%3\">\n"
+                          "   <transform>1,0,0,0,1,0,0,0,1</transform>\n"
+                          "  </position>\n"
+                          "  <content font=\"%4\" font-weight=\"%5\" font-pixel-size=\"%6\" font-italic=\"%7\" font-underline=\"%8\" "
+                          "letter-spacing=\"%9\" font-color=\"%10\" alignment=\"%11\" box-width=\"%12\" box-height=\"%13\"%14>%15</content>\n"
+                          " </item>\n")
+               .arg(z)
+               .arg(qRound(x))
+               .arg(qRound(y))
+               .arg(xmlAttr(family))
+               .arg(weight)
+               .arg(size)
+               .arg(italic ? 1 : 0)
+               .arg(underline ? 1 : 0)
+               .arg(letterSpacing)
+               .arg(color)
+               .arg(alignment)
+               .arg(boxWidth, 0, 'f', 2)
+               .arg(boxHeight, 0, 'f', 2)
+               .arg(extra)
+               .arg(text.toHtmlEscaped());
+    return true;
+}
+
+bool titleRectItem(const QJsonObject &item, int z, QString &xml, QString &error)
+{
+    for (const QString &field : {QStringLiteral("x"), QStringLiteral("y"), QStringLiteral("width"), QStringLiteral("height")}) {
+        if (!item.value(field).isDouble()) {
+            error = QStringLiteral("a rect item needs x, y, width and height");
+            return false;
+        }
+    }
+    if (item.value(QStringLiteral("width")).toDouble() <= 0 || item.value(QStringLiteral("height")).toDouble() <= 0) {
+        error = QStringLiteral("a rect item needs a positive width and height");
+        return false;
+    }
+    QString fill = QStringLiteral("0,0,0,255");
+    if (item.contains(QStringLiteral("color")) && !titleColor(item.value(QStringLiteral("color")), QStringLiteral("color"), fill, error)) {
+        return false;
+    }
+    QString border = QStringLiteral("0,0,0,0");
+    if (item.contains(QStringLiteral("border_color")) && !titleColor(item.value(QStringLiteral("border_color")), QStringLiteral("border_color"), border, error)) {
+        return false;
+    }
+    const double borderWidth = item.value(QStringLiteral("border_width")).toDouble(0);
+    xml += QStringLiteral(" <item z-index=\"%1\" type=\"QGraphicsRectItem\">\n"
+                          "  <position x=\"%2\" y=\"%3\">\n"
+                          "   <transform>1,0,0,0,1,0,0,0,1</transform>\n"
+                          "  </position>\n"
+                          "  <content rect=\"0,0,%4,%5\" pencolor=\"%6\" penwidth=\"%7\" brushcolor=\"%8\"/>\n"
+                          " </item>\n")
+               .arg(z)
+               .arg(item.value(QStringLiteral("x")).toDouble())
+               .arg(item.value(QStringLiteral("y")).toDouble())
+               .arg(item.value(QStringLiteral("width")).toDouble())
+               .arg(item.value(QStringLiteral("height")).toDouble())
+               .arg(border)
+               .arg(borderWidth)
+               .arg(fill);
+    return true;
+}
+
+bool titleImageItem(const QJsonObject &item, int z, QString &xml, QString &error)
+{
+    const QString path = item.value(QStringLiteral("path")).toString();
+    QImage image;
+    if (path.isEmpty() || !QFileInfo(path).isAbsolute() || !image.load(path)) {
+        error = QStringLiteral("an image item needs path: an absolute path to a readable image, got \"%1\"").arg(path);
+        return false;
+    }
+    double sx = 1;
+    double sy = 1;
+    if (item.contains(QStringLiteral("width"))) {
+        sx = item.value(QStringLiteral("width")).toDouble() / image.width();
+        sy = item.contains(QStringLiteral("height")) ? item.value(QStringLiteral("height")).toDouble() / image.height() : sx;
+    } else if (item.contains(QStringLiteral("height"))) {
+        sy = item.value(QStringLiteral("height")).toDouble() / image.height();
+        sx = sy;
+    }
+    if (sx <= 0 || sy <= 0) {
+        error = QStringLiteral("an image item's width/height must be positive");
+        return false;
+    }
+    xml += QStringLiteral(" <item z-index=\"%1\" type=\"QGraphicsPixmapItem\">\n"
+                          "  <position x=\"%2\" y=\"%3\">\n"
+                          "   <transform zoom=\"100\">%4,0,0,0,%5,0,0,0,1</transform>\n"
+                          "  </position>\n"
+                          "  <content url=\"%6\"/>\n"
+                          " </item>\n")
+               .arg(z)
+               .arg(item.value(QStringLiteral("x")).toDouble())
+               .arg(item.value(QStringLiteral("y")).toDouble())
+               .arg(sx)
+               .arg(sy)
+               .arg(xmlAttr(path));
+    return true;
+}
+
+// The whole title document from a command: items (or the legacy text +
+// style), a background, a duration.
+bool buildTitleXml(const QJsonObject &command, int duration, QString &xml, QString &error)
+{
+    const QSize frame = pCore->getCurrentFrameSize();
+    QJsonArray items = command.value(QStringLiteral("items")).toArray();
+    if (items.isEmpty() && command.contains(QStringLiteral("text"))) {
+        // The original single-text form: centred, style.font/font_size/color.
+        const QJsonObject style = command.value(QStringLiteral("style")).toObject();
+        QJsonObject item{{QStringLiteral("type"), QStringLiteral("text")}, {QStringLiteral("text"), command.value(QStringLiteral("text"))}};
+        if (style.contains(QStringLiteral("font"))) {
+            item[QStringLiteral("font")] = style.value(QStringLiteral("font"));
+        }
+        if (style.contains(QStringLiteral("font_size"))) {
+            item[QStringLiteral("size")] = style.value(QStringLiteral("font_size"));
+        }
+        if (style.contains(QStringLiteral("color"))) {
+            item[QStringLiteral("color")] = style.value(QStringLiteral("color"));
+        }
+        items << item;
+    }
+    if (items.isEmpty()) {
+        error = QStringLiteral("give items (text / rect / image), or text");
+        return false;
+    }
+    QString background = QStringLiteral("0,0,0,0");
+    if (command.contains(QStringLiteral("background")) &&
+        !titleColor(command.value(QStringLiteral("background")), QStringLiteral("background"), background, error)) {
+        return false;
+    }
+    QString body;
+    int z = 0;
+    for (const QJsonValue &value : std::as_const(items)) {
+        const QJsonObject item = value.toObject();
+        const QString type = item.value(QStringLiteral("type")).toString(QStringLiteral("text"));
+        bool ok = false;
+        if (type == QLatin1String("text")) {
+            ok = titleTextItem(item, frame, z, body, error);
+        } else if (type == QLatin1String("rect")) {
+            ok = titleRectItem(item, z, body, error);
+        } else if (type == QLatin1String("image")) {
+            ok = titleImageItem(item, z, body, error);
+        } else {
+            error = QStringLiteral("item type must be text, rect or image, got \"%1\"").arg(type);
+        }
+        if (!ok) {
+            error = QStringLiteral("item %1: %2").arg(z).arg(error);
+            return false;
+        }
+        ++z;
+    }
+    xml = QStringLiteral("<kdenlivetitle width=\"%1\" height=\"%2\" out=\"%3\">\n%4"
+                         " <startviewport rect=\"0,0,%1,%2\"/>\n"
+                         " <endviewport rect=\"0,0,%1,%2\"/>\n"
+                         " <background color=\"%5\"/>\n"
+                         "</kdenlivetitle>")
+              .arg(frame.width())
+              .arg(frame.height())
+              .arg(duration)
+              .arg(body)
+              .arg(background);
+    return true;
+}
+
 } // namespace
 
 // ===========================================================================
@@ -1026,6 +1386,8 @@ bool AiCommands::execute(const QJsonObject &command, QJsonObject &result, QStrin
         {QStringLiteral("bin_list"), &AiCommands::cmdBinList},
         {QStringLiteral("bin_add_color"), &AiCommands::cmdBinAddColor},
         {QStringLiteral("bin_add_title"), &AiCommands::cmdBinAddTitle},
+        {QStringLiteral("title_get"), &AiCommands::cmdTitleGet},
+        {QStringLiteral("title_update"), &AiCommands::cmdTitleUpdate},
         {QStringLiteral("timeline_list"), &AiCommands::cmdTimelineList},
         {QStringLiteral("track_add"), &AiCommands::cmdTrackAdd},
         {QStringLiteral("track_set"), &AiCommands::cmdTrackSet},
@@ -1533,60 +1895,15 @@ bool AiCommands::cmdBinAddTitle(const QJsonObject &command, QJsonObject &result,
         error = QStringLiteral("duration must be at least one frame");
         return false;
     }
-    const QString text = command.value(QStringLiteral("text")).toString();
-    if (text.isEmpty()) {
+    if (command.contains(QStringLiteral("text")) && command.value(QStringLiteral("text")).toString().isEmpty() &&
+        !command.contains(QStringLiteral("items"))) {
         error = QStringLiteral("text is required");
         return false;
     }
-    const QJsonObject style = command.value(QStringLiteral("style")).toObject();
-    const QSize frameSize = pCore->getCurrentFrameSize();
-    const int fontSize = style.value(QStringLiteral("font_size")).toInt(64);
-    const QString fontColor = style.value(QStringLiteral("color")).toString(QStringLiteral("255,255,255,255"));
-    // The font must resolve to itself, the same test DocumentChecker applies
-    // on open (QFontInfo(QFont(name)).family() == name, documentchecker.cpp).
-    // A font that does not — the old hard-coded default "Sans" on a box that
-    // only aliases it to "Noto Sans" — makes every later project_open stop
-    // on the modal "missing items" dialog, which an unattended channel can
-    // never click (seen 2026-10-01). So the default is the system UI font as
-    // it actually resolves, and a named font that is not installed is refused.
-    QString fontFamily;
-    if (style.contains(QStringLiteral("font"))) {
-        fontFamily = style.value(QStringLiteral("font")).toString();
-        const QString resolved = QFontInfo(QFont(fontFamily)).family();
-        if (resolved != fontFamily) {
-            error = QStringLiteral("font not installed: ") + fontFamily + QStringLiteral(" (it would fall back to \"") + resolved +
-                    QStringLiteral("\")");
-            return false;
-        }
-    } else {
-        fontFamily = QFontInfo(QFontDatabase::systemFont(QFontDatabase::GeneralFont)).family();
+    QString titleXml;
+    if (!buildTitleXml(command, duration, titleXml, error)) {
+        return false;
     }
-    const int textWidth = qMax(100, frameSize.width() - 160);
-    const int x = (frameSize.width() - textWidth) / 2;
-    const int y = (frameSize.height() - fontSize) / 2;
-
-    const QString titleXml = QStringLiteral("<kdenlivetitle width=\"%1\" height=\"%2\" out=\"%3\">\n"
-                                            " <item z-index=\"0\" type=\"QGraphicsTextItem\">\n"
-                                            "  <position x=\"%4\" y=\"%5\">\n"
-                                            "   <transform>1,0,0,0,1,0,0,0,1</transform>\n"
-                                            "  </position>\n"
-                                            "  <content font-color=\"%6\" font-outline-color=\"0,0,0,255\" font-pixel-size=\"%7\" "
-                                            "font-italic=\"0\" font-underline=\"0\" font-weight=\"50\" font=\"%8\" font-outline=\"0\">%9</content>\n"
-                                            " </item>\n"
-                                            " <startviewport rect=\"0,0,%1,%2\"/>\n"
-                                            " <endviewport rect=\"0,0,%1,%2\"/>\n"
-                                            " <background color=\"0,0,0,0\"/>\n"
-                                            "</kdenlivetitle>")
-                                  .arg(frameSize.width())
-                                  .arg(frameSize.height())
-                                  .arg(duration)
-                                  .arg(x)
-                                  .arg(y)
-                                  .arg(fontColor)
-                                  .arg(fontSize)
-                                  .arg(fontFamily)
-                                  .arg(text.toHtmlEscaped());
-
     std::unordered_map<QString, QString> properties;
     properties[QStringLiteral("xmldata")] = titleXml;
     const QString name = command.value(QStringLiteral("name")).toString(QStringLiteral("Title"));
@@ -1597,6 +1914,76 @@ bool AiCommands::cmdBinAddTitle(const QJsonObject &command, QJsonObject &result,
         return false;
     }
     result[QStringLiteral("bin_id")] = id;
+    return true;
+}
+
+std::shared_ptr<ProjectClip> AiCommands::titleClip(const QJsonObject &command, QString &error)
+{
+    std::shared_ptr<ProjectItemModel> bin = currentBin(error);
+    if (!bin) {
+        return nullptr;
+    }
+    const QString binId = command.value(QStringLiteral("bin_id")).toVariant().toString();
+    std::shared_ptr<ProjectClip> clip = binId.isEmpty() ? nullptr : bin->getClipByBinID(binId);
+    if (!clip) {
+        error = QStringLiteral("unknown bin_id (bin_list lists them)");
+        return nullptr;
+    }
+    if (clip->clipType() != ClipType::Text) {
+        error = QStringLiteral("bin clip %1 is not a title").arg(binId);
+        return nullptr;
+    }
+    return clip;
+}
+
+bool AiCommands::cmdTitleGet(const QJsonObject &command, QJsonObject &result, QString &error)
+{
+    std::shared_ptr<ProjectClip> clip = titleClip(command, error);
+    if (!clip) {
+        return false;
+    }
+    result[QStringLiteral("bin_id")] = clip->clipId();
+    result[QStringLiteral("duration")] = int(clip->frameDuration());
+    result[QStringLiteral("xml")] = clip->getProducerProperty(QStringLiteral("xmldata"));
+    return true;
+}
+
+// Replace a title's content, as the title editor's OK does (Bin::
+// showTitleWidget): the new xmldata (and length) through
+// Bin::slotEditClipCommand, one undo step, every use of the clip updated.
+bool AiCommands::cmdTitleUpdate(const QJsonObject &command, QJsonObject &result, QString &error)
+{
+    std::shared_ptr<ProjectClip> clip = titleClip(command, error);
+    if (!clip) {
+        return false;
+    }
+    const int current = int(clip->frameDuration());
+    int duration = current;
+    if ((command.contains(QStringLiteral("duration")) || command.contains(QStringLiteral("duration_seconds"))) &&
+        !resolveFrames(command, QStringLiteral("duration"), QStringLiteral("duration_seconds"), duration, error)) {
+        return false;
+    }
+    if (duration <= 0) {
+        error = QStringLiteral("duration must be at least one frame");
+        return false;
+    }
+    QString titleXml;
+    if (!buildTitleXml(command, duration, titleXml, error)) {
+        return false;
+    }
+    QMap<QString, QString> newProps;
+    newProps.insert(QStringLiteral("xmldata"), titleXml);
+    if (duration != current) {
+        newProps.insert(QStringLiteral("out"), clip->framesToTime(duration - 1));
+        newProps.insert(QStringLiteral("kdenlive:duration"), clip->framesToTime(duration));
+    }
+    QMap<QString, QString> oldProps = clip->currentProperties(newProps);
+    newProps.insert(QStringLiteral("force_reload"), QStringLiteral("1"));
+    oldProps.insert(QStringLiteral("force_reload"), QStringLiteral("1"));
+    pCore->bin()->slotEditClipCommand(clip->clipId(), oldProps, newProps);
+    pCore->refreshProjectMonitorOnce();
+    result[QStringLiteral("bin_id")] = clip->clipId();
+    result[QStringLiteral("duration")] = int(clip->frameDuration());
     return true;
 }
 
@@ -4039,19 +4426,50 @@ QJsonArray AiCommands::toolSpecs()
                        {"duration_seconds", "number", "length in seconds, instead of duration"},
                        {"name", "string", "clip name in the bin"}});
 
-    tools << toolSpec(
-        "bin_add_title",
-        "Add a simple title card clip (centred text on a transparent background) to the bin.",
-        {{"text", "string", "the text to show", true},
-         {"duration", "integer", "length in frames"},
-         {"duration_seconds", "number", "length in seconds, instead of duration"},
-         {"name", "string", "clip name in the bin"},
-         {"style", "object", "optional {font, font_size, color (\"r,g,b,a\")}", false, objectSchema()}});
+    {
+        QJsonObject items;
+        items[QStringLiteral("items")] = QJsonObject{{QStringLiteral("type"), QStringLiteral("object")}};
+        const QList<FieldSpec> titleFields = {
+            {"items", "array",
+             "drawn in order, each an object. text: {type \"text\", text (\\n for new lines), font (installed family; "
+             "default the system font), size (pixels, default 64), color, weight (\"normal\", \"bold\" or 100-900), "
+             "italic, underline, align (left|center|right: the lines inside the text box, default center), letter_spacing, "
+             "line_spacing, outline {width, color}, shadow {color, blur, x, y}, and either x+y (the box's top-left, "
+             "pixels) or h (left|center|right) + v (top|center|bottom) + margin}. rect: {type \"rect\", x, y, width, "
+             "height, color, border_color, border_width}. image: {type \"image\", path (absolute), x, y, width/height "
+             "to scale}. Colors are \"#RRGGBB\", \"#RRGGBBAA\" or \"r,g,b,a\".",
+             false, items},
+            {"background", "string", "background color (default transparent)"},
+            {"text", "string", "shorthand for one centred text item"},
+            {"style", "object", "with text: font, font_size, color", false, objectSchema()},
+        };
+        QList<FieldSpec> addFields = {{"duration", "integer", "length in frames"},
+                                      {"duration_seconds", "number", "length in seconds, instead of duration"},
+                                      {"name", "string", "clip name in the bin"}};
+        addFields.append(titleFields);
+        tools << toolSpec("bin_add_title",
+                          "Add a title clip to the bin: text items placed and aligned on the frame, plus rectangles and "
+                          "images, over a background, in Kdenlive's own title format (editable later in its title "
+                          "editor). Everything is checked first: an uninstalled font, a bad color or a missing image "
+                          "adds nothing.",
+                          addFields);
+        tools << toolSpec("title_get", "A title clip's title document (kdenlivetitle XML) and length.",
+                          {{"bin_id", "string", "id from bin_list", true}});
+        QList<FieldSpec> updateFields = {{"bin_id", "string", "id from bin_list", true},
+                                         {"duration", "integer", "new length in frames (default: unchanged)"},
+                                         {"duration_seconds", "number", "instead of duration"}};
+        updateFields.append(titleFields);
+        tools << toolSpec("title_update",
+                          "Replace a title clip's content, as the title editor's OK does: every use of the clip on the "
+                          "timeline changes. Same fields as bin_add_title. One undo step.",
+                          updateFields);
+    }
 
     tools << toolSpec("timeline_list",
                       "Every track (id, name = positional tag like V1/A2, label = the track's own name, "
-                      "audio/video, locked) with its clips (id, bin id, "
-                      "position, in, out, duration, name), plus compositions and guides.",
+                      "audio/video, locked, muted for audio / hidden for video) with its clips (id, bin id, "
+                      "position, in = first source frame, out = last timeline frame, duration, name, speed in percent, "
+                      "grouped_with when grouped), plus compositions and guides.",
                       {});
 
     tools << toolSpec("track_add", "Add a track.",
