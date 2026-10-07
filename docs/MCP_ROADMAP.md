@@ -47,7 +47,7 @@ Status: `todo` · `doing` · `done <commit>`.
 | 7 | Bin: folders, delete, rename, clip properties, proxies | done (see Log) |
 | 8 | Project settings after creation; render options (range, custom params) | done (see Log) |
 | 9 | `otio_import` (OpenTimelineIO interchange, the external render path) | done (see Log) |
-| 10 | Audio mixer (track volume/pan), multicam, speech-to-text, object tracking and masks: each assessed, built if feasible headless | done except speech-to-text (blocked: needs a model download, which needs a decision) |
+| 10 | Audio mixer (track volume/pan), multicam, speech-to-text, object tracking and masks: each assessed, built if feasible headless | done except speech-to-text and AI object masks (both need a model download, which needs a decision) |
 | 11 | Kdenlive's own startup prompts (crash splash, autosave recovery) answerable unattended | done (see Log) |
 | 12 | F5: unattended state scoped so a person's own File > Open is never auto-cancelled | done (see Log) |
 
@@ -211,9 +211,24 @@ read off the pixels.
 - Speech-to-text: **blocked, needs a decision.** Kdenlive needs Whisper or Vosk
   and a model. Neither is installed (`import whisper` / `import vosk` fail),
   and installing either is a download.
-- Object tracking: MLT's `opencv.tracker` filter is installed. It needs
-  Kdenlive's analysis job (a Filterjob parameter) to run. Not built yet.
+- Object tracking: done. `effect_analyse` runs an effect's analysis job
+  (FilterTask, as the Analyse button does). The Motion Tracker follows a
+  moving square at exactly its 100 px/s.
 - Effects on a track's or the master's effect stack: done. Every effect tool takes clip_id, track_id or master.
+
+## Still open after the phases (in the order they will be taken)
+
+1. **Engine fix for the delete-while-loading deadlock** (phase 7): make
+   `ClipLoadTask::abort` not take ProjectItemModel's lock while a deletion
+   holds it, so the GUI cannot hang either.
+2. **Parameters not yet writable** (phase 1): the rotoscoping spline (a
+   drawn mask), and the fake rect/point parameters (one widget over several
+   MLT properties).
+3. **A frame-rate change** in project_settings_set (phase 8).
+4. **Turning a clip's video off does not reach its uses already on the
+   timeline** over MCP (phase 7 note). Check what the GUI does first.
+5. **Blocked, needs a decision (downloads):** speech-to-text (Whisper or Vosk
+   and a model) and the AI object mask (SAM models).
 
 ## Log
 
