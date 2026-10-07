@@ -17,6 +17,7 @@ SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
 #include "definitions.h"
 #include "doc/docundostack.hpp"
 #include "doc/documentchecker.h"
+#include "doc/kthumb.h"
 #include "doc/kdenlivedoc.h"
 #include "mainwindow.h"
 #include "jobs/filtertask.h"
@@ -527,6 +528,7 @@ bool paramSettable(ParamType type)
     case ParamType::Url:
     case ParamType::Keywords:
     case ParamType::Fontfamily:
+    case ParamType::Roto_spline:
         return true;
     default:
         return false;
@@ -537,7 +539,8 @@ bool paramSettable(ParamType type)
 // per keyframe (a rect "x y w h opacity", a point "x y", a color).
 bool paramKeyframable(ParamType type)
 {
-    return type == ParamType::KeyframeParam || type == ParamType::AnimatedRect || type == ParamType::AnimatedPoint || type == ParamType::Color;
+    return type == ParamType::KeyframeParam || type == ParamType::AnimatedRect || type == ParamType::AnimatedPoint || type == ParamType::Color ||
+        type == ParamType::Roto_spline;
 }
 
 bool paramIsNumber(ParamType type)
@@ -616,12 +619,116 @@ bool paramRange(const std::shared_ptr<AssetParameterModel> &model, const QModelI
     return true;
 }
 
+// The rotoscoping spline (a drawn mask). Kdenlive keeps it as JSON: a map
+// of zero-padded absolute frame -> list of Bezier points, each
+// [handle1, point, handle2] in 0..1 frame coordinates
+// (KeyframeModel::getRotoProperty, RotoHelper::getSpline). The tools take a
+// polygon in pixels, [[x, y], ...], with sharp corners (handles on the point).
+bool rotoPolygon(const QJsonValue &value, QJsonArray &spline, QString &error)
+{
+    const QSize frame = pCore->getCurrentFrameSize();
+    const QJsonArray points = value.toArray();
+    if (points.size() < 3) {
+        error = QStringLiteral("a mask is a polygon: at least three [x, y] points in pixels");
+        return false;
+    }
+    for (const QJsonValue &pv : points) {
+        const QJsonArray xy = pv.toArray();
+        if (xy.size() != 2 || !xy.at(0).isDouble() || !xy.at(1).isDouble()) {
+            error = QStringLiteral("every mask point is [x, y] in pixels");
+            return false;
+        }
+        const QJsonArray p{xy.at(0).toDouble() / frame.width(), xy.at(1).toDouble() / frame.height()};
+        spline << QJsonArray{p, p, p};
+    }
+    return true;
+}
+
+QJsonArray rotoPoints(const QJsonValue &spline)
+{
+    const QSize frame = pCore->getCurrentFrameSize();
+    QJsonArray points;
+    for (const QJsonValue &bp : spline.toArray()) {
+        const QJsonArray triple = bp.toArray();
+        if (triple.size() == 3) {
+            const QJsonArray p = triple.at(1).toArray();
+            points << QJsonArray{qRound(p.at(0).toDouble() * frame.width()), qRound(p.at(1).toDouble() * frame.height())};
+        }
+    }
+    return points;
+}
+
+QString rotoFrameKey(const std::shared_ptr<AssetParameterModel> &model, const QModelIndex &idx, int frame)
+{
+    const int in = model->data(idx, AssetParameterModel::ParentInRole).toInt();
+    const int out = in + model->data(idx, AssetParameterModel::ParentDurationRole).toInt();
+    return QString::number(frame).rightJustified(int(log10(double(qMax(out, 1)))) + 1, QLatin1Char('0'));
+}
+
+QJsonArray readRotoKeyframes(const std::shared_ptr<AssetParameterModel> &model, const QModelIndex &idx)
+{
+    QJsonArray out;
+    const QString name = model->data(idx, AssetParameterModel::NameRole).toString();
+    const QJsonDocument doc = QJsonDocument::fromJson(model->getParam(name).toUtf8());
+    const int base = keyframeBase(model, idx);
+    if (doc.isArray()) {
+        out << QJsonObject{{QStringLiteral("frame"), 0}, {QStringLiteral("value"), rotoPoints(doc.array())}, {QStringLiteral("type"), QStringLiteral("linear")}};
+    } else if (doc.isObject()) {
+        const QJsonObject map = doc.object();
+        QList<int> frames;
+        for (auto it = map.constBegin(); it != map.constEnd(); ++it) {
+            frames << it.key().toInt();
+        }
+        std::sort(frames.begin(), frames.end());
+        for (int f : std::as_const(frames)) {
+            QJsonValue v;
+            for (auto it = map.constBegin(); it != map.constEnd(); ++it) {
+                if (it.key().toInt() == f) {
+                    v = it.value();
+                }
+            }
+            out << QJsonObject{{QStringLiteral("frame"), f - base}, {QStringLiteral("value"), rotoPoints(v)}, {QStringLiteral("type"), QStringLiteral("linear")}};
+        }
+    }
+    return out;
+}
+
+bool buildRoto(const std::shared_ptr<AssetParameterModel> &model, const QModelIndex &idx, const QList<std::pair<int, QJsonValue>> &keys, QString &anim,
+               QString &error)
+{
+    const int base = keyframeBase(model, idx);
+    const int duration = model->data(idx, AssetParameterModel::ParentDurationRole).toInt();
+    QJsonObject map;
+    for (const auto &key : keys) {
+        if (key.first < 0 || (duration > 0 && key.first >= duration)) {
+            error = QStringLiteral("keyframe at frame %1 is outside the item (frames 0 to %2)").arg(key.first).arg(duration - 1);
+            return false;
+        }
+        QJsonArray spline;
+        if (!rotoPolygon(key.second, spline, error)) {
+            error = QStringLiteral("keyframe at frame %1: %2").arg(key.first).arg(error);
+            return false;
+        }
+        const QString frameKey = rotoFrameKey(model, idx, base + key.first);
+        if (map.contains(frameKey)) {
+            error = QStringLiteral("two keyframes at frame %1").arg(key.first);
+            return false;
+        }
+        map.insert(frameKey, spline);
+    }
+    anim = QString::fromUtf8(QJsonDocument(map).toJson(QJsonDocument::Compact));
+    return true;
+}
+
 // The keyframes an animated parameter holds, frames relative to the item.
 // A fixed value is one keyframe at frame 0, as Kdenlive's keyframe editor
 // shows it — whether stored as "0=1" (Kdenlive's own default) or as a plain
 // "1" (MLT's constant, what effect_set writes).
 QJsonArray readKeyframes(const std::shared_ptr<AssetParameterModel> &model, const QModelIndex &idx)
 {
+    if (paramType(model, idx) == ParamType::Roto_spline) {
+        return readRotoKeyframes(model, idx);
+    }
     QJsonArray out;
     const QString name = model->data(idx, AssetParameterModel::NameRole).toString();
     const QString anim = model->getParam(name);
@@ -737,6 +844,10 @@ bool paramValueToMlt(const std::shared_ptr<AssetParameterModel> &model, const QM
 {
     const ParamType type = paramType(model, idx);
     const QString name = model->data(idx, AssetParameterModel::NameRole).toString();
+    if (type == ParamType::Roto_spline) {
+        // One fixed mask: a single keyframe at the item's first frame.
+        return buildRoto(model, idx, {{0, value}}, out, error);
+    }
     if (paramIsNumber(type)) {
         if (!value.isDouble() || !std::isfinite(value.toDouble())) {
             error = QStringLiteral("%1 takes a number").arg(name);
@@ -830,6 +941,15 @@ struct KeyIn
 // checked), written the way KeyframeModel::getAnimProperty writes its own.
 bool buildAnimation(const std::shared_ptr<AssetParameterModel> &model, const QModelIndex &idx, QList<KeyIn> keys, QString &anim, QString &error)
 {
+    if (paramType(model, idx) == ParamType::Roto_spline) {
+        // Masks move straight between keyframes (the rotoscoping filter
+        // interpolates the points); the keyframe type is not used.
+        QList<std::pair<int, QJsonValue>> masks;
+        for (const KeyIn &key : keys) {
+            masks.append({key.frame, key.value});
+        }
+        return buildRoto(model, idx, masks, anim, error);
+    }
     const ParamType type = paramType(model, idx);
     const QString name = model->data(idx, AssetParameterModel::NameRole).toString();
     const int base = keyframeBase(model, idx);
@@ -3405,6 +3525,15 @@ bool AiCommands::cmdClipTimeRemap(const QJsonObject &command, QJsonObject &resul
             error = QStringLiteral("Kdenlive refused to turn remapping off for clip %1; nothing changed").arg(clipId);
             return false;
         }
+        const ObjectId owner(KdenliveObjectType::TimelineClip, clipId, pCore->currentTimelineId());
+        Fun refresh = [owner]() {
+            pCore->refreshProjectItem(owner);
+            pCore->invalidateItem(owner);
+            return true;
+        };
+        refresh();
+        PUSH_LAMBDA(refresh, undo);
+        PUSH_LAMBDA(refresh, redo);
         pCore->pushUndo(undo, redo, QStringLiteral("Disable time remap"));
         result[QStringLiteral("clip_id")] = clipId;
         result[QStringLiteral("remapped")] = false;
@@ -5614,8 +5743,12 @@ bool AiCommands::cmdFrameScreenshot(const QJsonObject &command, QJsonObject &res
         error = QStringLiteral("project monitor is not available");
         return false;
     }
+    std::shared_ptr<TimelineItemModel> timeline = currentTimeline(error);
+    if (!timeline) {
+        return false;
+    }
+    int position = monitor->position();
     if (command.contains(QStringLiteral("position")) || command.contains(QStringLiteral("position_seconds"))) {
-        int position = 0;
         if (!resolveFrames(command, QStringLiteral("position"), QStringLiteral("position_seconds"), position, error)) {
             return false;
         }
@@ -5623,20 +5756,18 @@ bool AiCommands::cmdFrameScreenshot(const QJsonObject &command, QJsonObject &res
         QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
     }
 
-    QTemporaryFile file(QDir::tempPath() + QStringLiteral("/kdenliveai-frame-XXXXXX.png"));
-    file.setAutoRemove(false);
-    if (!file.open()) {
-        error = QStringLiteral("failed to create a temporary file");
-        return false;
-    }
-    const QString path = file.fileName();
-    file.close();
-    file.remove(); // extractFrameToFile writes it fresh
-
-    monitor->getControllerProxy()->extractFrameToFile(monitor->position(), {QString(), path, QString()}, false, false);
-
-    QImage image(path);
-    QFile::remove(path);
+    // The frame is taken from the timeline itself, sought to the position on
+    // this thread, then got: the monitor's own extraction
+    // (MonitorProxy::extractFrameToFile) takes the monitor producer's frame
+    // wherever its asynchronous seek has got to, and under load that was
+    // still the previous position (seen 2026-10-07: an old frame returned).
+    // The conversion is the same as the monitor's (KThumb::getFrame).
+    const QSize size = pCore->getCurrentFrameSize();
+    const QSize display = pCore->getCurrentFrameDisplaySize();
+    Mlt::Producer producer(*timeline->tractor());
+    producer.seek(position);
+    std::unique_ptr<Mlt::Frame> frame(producer.get_frame());
+    QImage image = frame ? KThumb::getFrame(frame.get(), size.width(), size.height(), display.width()) : QImage();
     if (image.isNull()) {
         error = QStringLiteral("failed to extract a frame at the current position");
         return false;

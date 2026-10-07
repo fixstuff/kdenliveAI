@@ -1334,8 +1334,38 @@ def phase7b(c, r, shots, out, media_dir):
     r.check(P + "and bin clip N's reload finished (video back on, not marked missing)", info.get("video_enabled") is True,
             json.dumps(info)[:300])
 
+# ---------------------------------------------------------------------------
+# Phase 1b: masks — the rotoscoping spline
+# ---------------------------------------------------------------------------
 
-PHASES = {"1": phase1, "2": phase2, "3": phase3, "3b": phase3b, "4": phase4, "5": phase5, "6": phase6, "7": phase7, "7b": phase7b, "8": phase8, "9": phase9, "10": phase10, "10fx": phase10fx, "10track": phase10track, "12": phase12}
+def phase1b(c, r, shots, out, media_dir):
+    P = "P1b."
+    c.call("project_new", {"width": 640, "height": 360, "fps": 25, "discard_changes": True})
+    v = video_track(c)
+    clip = white_clip(c, v, 0, 100)
+    c.call("effect_add", {"clip_id": clip, "effect_id": "rotoscoping"})
+    spline = next(p for p in c.call("effect_params", {"clip_id": clip, "row": 0})["params"] if p["name"] == "spline")
+    r.check(P + "the spline is settable and keyframable", spline["settable"] and spline["keyframable"], json.dumps(spline)[:200])
+    tl_square = [[0, 0], [320, 0], [320, 180], [0, 180]]
+    br_square = [[320, 180], [640, 180], [640, 360], [320, 360]]
+    c.call("effect_set", {"clip_id": clip, "row": 0, "params": {"spline": tl_square}})
+    tl, br = shots.at(10, "iw/4:ih/4:iw/8:ih/8"), shots.at(10, "iw/4:ih/4:iw*5/8:ih*5/8")
+    r.check(P + "rendered: only the masked top-left quarter shows", tl > 200 and br < 30, f"inside {tl:.0f}, outside {br:.0f}")
+    res = c.call("effect_keyframes", {"clip_id": clip, "row": 0, "param": "spline",
+                                      "keyframes": [{"frame": 0, "value": tl_square}, {"frame": 50, "value": br_square}]})
+    got = [(k["frame"], k["value"]) for k in res["keyframes"]]
+    r.check(P + "mask keyframes read back in pixels", got == [(0, tl_square), (50, br_square)], json.dumps(got))
+    a_tl, a_br = shots.at(50, "iw/4:ih/4:iw/8:ih/8"), shots.at(50, "iw/4:ih/4:iw*5/8:ih*5/8")
+    r.check(P + "rendered: by frame 50 the mask has moved to the bottom-right", a_br > 200 and a_tl < 30, f"top-left {a_tl:.0f}, bottom-right {a_br:.0f}")
+    c.call("undo")
+    r.check(P + "mask keyframes are one undo step", len(c.call("effect_params", {"clip_id": clip, "row": 0})["params"][0]["keyframes"]) == 1)
+    expect_error(r, P + "a mask needs three points", lambda: c.call("effect_set", {"clip_id": clip, "row": 0, "params": {"spline": [[0, 0], [5, 5]]}}),
+                 "at least three")
+    expect_error(r, P + "mask points are [x, y]", lambda: c.call("effect_set", {"clip_id": clip, "row": 0, "params": {"spline": [[0], [5, 5], [9, 9]]}}),
+                 "[x, y]")
+
+
+PHASES = {"1": phase1, "1b": phase1b, "2": phase2, "3": phase3, "3b": phase3b, "4": phase4, "5": phase5, "6": phase6, "7": phase7, "7b": phase7b, "8": phase8, "9": phase9, "10": phase10, "10fx": phase10fx, "10track": phase10track, "12": phase12}
 
 
 def main():

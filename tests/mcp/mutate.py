@@ -175,6 +175,14 @@ MUTANTS["7b"] = [
      "        if (t->ownerId().type != owner.type) {\n            ix--;\n            continue;\n        }\n", ""),
 ]
 
+MUTANTS["1b"] = [
+    ("roto-not-normalised", AI, "        const QJsonArray p{xy.at(0).toDouble() / frame.width(), xy.at(1).toDouble() / frame.height()};",
+     "        const QJsonArray p{xy.at(0).toDouble(), xy.at(1).toDouble()};"),
+    ("roto-not-settable", AI, "    case ParamType::Fontfamily:\n    case ParamType::Roto_spline:\n        return true;",
+     "    case ParamType::Fontfamily:\n        return true;"),
+    ("roto-only-first-keyframe", AI, "        return buildRoto(model, idx, masks, anim, error);", "        return buildRoto(model, idx, masks.mid(0, 1), anim, error);"),
+]
+
 MUTANTS["12"] = [
     ("no-input-blocker", AI, "    const UserInputBlocker blockInput;\n", ""),
 ]

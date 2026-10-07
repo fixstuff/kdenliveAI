@@ -228,9 +228,9 @@ read off the pixels.
    hangs the unfixed app every time. Still guarded by bin_delete's idle wait:
    deleting a bin clip during its own load (same owner), where abort still
    needs the lock the deletion holds.
-2. **Parameters not yet writable** (phase 1): the rotoscoping spline (a
-   drawn mask), and the fake rect/point parameters (one widget over several
-   MLT properties).
+2. **Parameters not yet writable** (phase 1): the rotoscoping spline is done
+   (masks as pixel polygons, fixed or keyframed; P1b 7/7, mutants 3/3). Still
+   open: the fake rect/point parameters (only Vignette uses them).
 3. **A frame-rate change** in project_settings_set (phase 8).
 4. **Turning a clip's video off does not reach its uses already on the
    timeline** over MCP (phase 7 note). Check what the GUI does first.
@@ -240,6 +240,8 @@ read off the pixels.
 ## Log
 
 Newest first. One line per landed step: what, commit, test result.
+
+- 2026-10-07 masks + screenshot fix: rotoscoping spline settable/keyframable as pixel polygons (P1b 7/7, mutants 3/3). frame_screenshot now takes the frame from the timeline sought on the GUI thread. It used the monitor producer's frame wherever its asynchronous seek had got to, and under load returned the previous position's frame. Not mutation-provable (timing): the full suite failed 2/2 before and passed 302/302 twice after; e2e 86/86.
 
 - 2026-10-07 phase 10 (tracking): effect_analyse (FilterTask, as the Analyse button). features P10track 6/6 (tracked path +20 px per 5 frames = the square's 100 px/s), e2e 86/86, mutants 3/3. mutate.py now deletes caught runs (the scratch tmpfs filled up once).
 

@@ -120,7 +120,7 @@ JSON Schema. The set, in workflow order:
 | `clip_marker_add`, `clip_marker_list`, `clip_marker_edit`, `clip_marker_delete` | a bin clip's markers, at frames of its source (they show wherever the clip is used); the same rules as guides, plus a marker must lie inside the clip |
 | `clip_group`, `clip_ungroup` | group clips and compositions so they move and delete together (Ctrl+G), and dissolve a clip's group. A picture and its sound inserted together are already a group: ungrouping that unlinks them. `timeline_list` gives each grouped clip's `grouped_with` |
 | `subtitle_add`, `subtitle_list`, `subtitle_edit`, `subtitle_delete` | the subtitle track. A subtitle is named by its layer and start frame. Edit changes text, start (keeping the length unless an end is given), end and layer as one undo step; delete is all or nothing. An entry that would overlap another on its layer, or names a layer the project does not have, is an error |
-| `monitor_seek`, `frame_screenshot` | move the project monitor's playhead, and render a frame there through MLT (not a screen grab — works on a hidden display) as a PNG |
+| `monitor_seek`, `frame_screenshot` | move the project monitor's playhead, and render a frame there through MLT (not a screen grab — works on a hidden display) as a PNG. The frame is taken from the timeline sought to the position, not from the monitor (whose seek is asynchronous) |
 | `render_presets`, `render_start`, `render_status` | render to a file via `kdenlive_render`, the same subprocess `--render` on the command line uses; poll a job by id. Options: an in/out range, consumer `params` over the preset (e.g. `s`, `crf`), two-pass, subtitles embedded as a stream, an audio file per track, one file per section between guides (`split_at_guides`), and the project metadata written into the file (on by default) |
 | `otio_import`, `otio_export` | OpenTimelineIO interchange through Kdenlive's own importer and exporter: import opens the .otio as a new project (media into the bin; tracks, clips, transitions and markers onto the timeline; a profile matching its frame rate), refusing first a file that is not OTIO or whose media are missing (Kdenlive would import those silently as missing clips). Importing into the open project is not offered: Kdenlive's importer then deletes that project's existing tracks. Export writes the timeline (`.otio` added if missing; overwrites) |
 | `project_settings_get`, `project_settings_set`, `profile_list` | the Project Settings dialog's changes: metadata (title, author, copyright, ... written into renders), proxy settings, and the profile (frame size and aspect at the same frame rate; a frame-rate change saves and reloads the project in Kdenlive and is refused here). Like the dialog, not undo steps; the project is marked modified |
@@ -228,9 +228,12 @@ timeline's frame 0.
 - Everything is checked before anything changes: an unknown parameter, a
   value outside `min`/`max`, a list value not among its `choices`, a frame
   outside the clip, two keyframes on one frame.
+- A mask (the Rotoscoping effect's `spline`) is a polygon in pixels,
+  `[[x, y], ...]`, at least three points with sharp corners: one value for a
+  fixed mask (`effect_set`), or keyframes to move it (`effect_keyframes`).
 - Not writable here yet: the fake rect/point parameters (one widget over
-  several MLT properties), the rotoscoping spline, and UI-only parameter
-  types. `effect_params` marks each with `settable` / `keyframable`.
+  several MLT properties, used by Vignette) and UI-only parameter types.
+  `effect_params` marks each with `settable` / `keyframable`.
 
 ### Undoing
 
