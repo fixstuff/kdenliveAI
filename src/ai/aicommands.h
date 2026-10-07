@@ -114,6 +114,12 @@ private:
     static bool cmdTrackAdd(const QJsonObject &command, QJsonObject &result, QString &error);
     static bool cmdTrackSet(const QJsonObject &command, QJsonObject &result, QString &error);
     static bool cmdTrackDelete(const QJsonObject &command, QJsonObject &result, QString &error);
+    static bool cmdTrackVolume(const QJsonObject &command, QJsonObject &result, QString &error);
+    static bool cmdTrackPan(const QJsonObject &command, QJsonObject &result, QString &error);
+    static bool cmdRangeRemove(const QJsonObject &command, QJsonObject &result, QString &error);
+    static bool cmdMulticamSelect(const QJsonObject &command, QJsonObject &result, QString &error);
+    // in/out (or _seconds) of a range, out after in.
+    static bool rangeFromCommand(const QJsonObject &command, int &in, int &out, QString &error);
 
     static bool cmdClipInsert(const QJsonObject &command, QJsonObject &result, QString &error);
     static bool cmdClipMove(const QJsonObject &command, QJsonObject &result, QString &error);

@@ -147,6 +147,14 @@ MUTANTS["3b"] = [
     ("remap-not-listed", AI, "                    clipEntry[QStringLiteral(\"time_remap\")] = true;\n", ""),
 ]
 
+MUTANTS["10"] = [
+    ("mixer-value-not-written", AI, "        fl->set(prop.toUtf8().constData(), value);\n", ""),
+    ("pan-mirrored", AI, "(pan + 1.0) / 2.0", "(1.0 - pan) / 2.0"),
+    ("multicam-lifts-the-kept-camera", AI, "        if (id != keep && !timeline->isAudioTrack(id) && !timeline->trackIsLocked(id)) {",
+     "        if (!timeline->isAudioTrack(id) && !timeline->trackIsLocked(id)) {"),
+    ("extract-acts-as-lift", AI, "QPoint(in, out), !ripple, -1, {}, undo, redo)", "QPoint(in, out), true, -1, {}, undo, redo)"),
+]
+
 MUTANTS["12"] = [
     ("no-input-blocker", AI, "    const UserInputBlocker blockInput;\n", ""),
 ]

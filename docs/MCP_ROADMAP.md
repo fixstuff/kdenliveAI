@@ -47,7 +47,7 @@ Status: `todo` · `doing` · `done <commit>`.
 | 7 | Bin: folders, delete, rename, clip properties, proxies | done (see Log) |
 | 8 | Project settings after creation; render options (range, custom params) | done (see Log) |
 | 9 | `otio_import` (OpenTimelineIO interchange, the external render path) | done (see Log) |
-| 10 | Audio mixer (track volume/pan), multicam, speech-to-text, object tracking and masks: each assessed, built if feasible headless | todo |
+| 10 | Audio mixer (track volume/pan), multicam, speech-to-text, object tracking and masks: each assessed, built if feasible headless | doing: mixer + ranges + multicam done; effects on track/master stacks next; tracking assessed; speech-to-text blocked |
 | 11 | Kdenlive's own startup prompts (crash splash, autosave recovery) answerable unattended | done (see Log) |
 | 12 | F5: unattended state scoped so a person's own File > Open is never auto-cancelled | done (see Log) |
 
@@ -197,9 +197,27 @@ read off the pixels.
   The preconditions (no running mask task, not modified) make that unlikely
   but do not make it impossible.
 
+## Phase 10 notes
+
+- Mixer: track_volume / track_pan write the mixer's own `volume` / `panner`
+  filters (internal_added 237) on the track tractor or the master, as undo
+  steps. Untested line: the path that creates them when missing. In a
+  running GUI the mixer has already made them for every audio track, so it
+  never ran. Kept for parity with MixerWidget::setupFilters.
+- Multicam is a range operation in Kdenlive (lift the other video tracks);
+  `multicam_select` does that. `range_remove` is the zone Lift/Extract.
+- Speech-to-text: **blocked, needs a decision.** Kdenlive needs Whisper or Vosk
+  and a model. Neither is installed (`import whisper` / `import vosk` fail),
+  and installing either is a download.
+- Object tracking: MLT's `opencv.tracker` filter is installed. It needs
+  Kdenlive's analysis job (a Filterjob parameter) to run. Not built yet.
+- Effects on a track's or the master's effect stack: next.
+
 ## Log
 
 Newest first. One line per landed step: what, commit, test result.
+
+- 2026-10-07 phase 10 (part): track_volume / track_pan (mixer filters, undoable), range_remove (zone extract/lift), multicam_select. features P10 20/20 (rendered: -12 dB exact, pan L only, master -6 dB), e2e 86/86, mutants 4/4 (+1 unobservable, dropped, see notes).
 
 - 2026-10-07 phase 3b: clip_time_remap (keyframed speed via the timeremap link, as the Time Remap panel; + time_remap in timeline_list). features P3b 15/15 (pixels prove double speed, freeze, backwards, undo, off, save/reopen), mutants 4/4. Not proven: that the audio half's map follows (its length does; its content is a constant tone).
 

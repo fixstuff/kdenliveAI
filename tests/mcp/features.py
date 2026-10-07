@@ -1114,8 +1114,99 @@ def phase3b(c, r, shots, out, media_dir):
     l10 = shots.at(10)
     r.check(P + "and the clip plays normally again", abs(l10 - luma_at_source(10)) < 12, f"luma {l10:.0f}, expected {luma_at_source(10):.0f}")
 
+# ---------------------------------------------------------------------------
+# Phase 10: audio mixer, ranges and multicam
+# ---------------------------------------------------------------------------
 
-PHASES = {"1": phase1, "2": phase2, "3": phase3, "3b": phase3b, "4": phase4, "5": phase5, "6": phase6, "7": phase7, "8": phase8, "9": phase9, "12": phase12}
+def channel_level(path, channel, freq=440, start=0.2, length=0.6):
+    """Level (dB) of freq in one channel (0 left, 1 right) of a rendered file."""
+    outp = subprocess.run(
+        [FFMPEG, "-nostdin", "-ss", str(start), "-t", str(length), "-i", str(path),
+         "-af", f"pan=mono|c0=c{channel},bandpass=f={freq}:width_type=q:w=30,volumedetect", "-f", "null", "-"],
+        capture_output=True, text=True, timeout=30, check=True).stderr
+    for line in outp.splitlines():
+        if "mean_volume:" in line:
+            return float(line.split("mean_volume:")[1].split()[0])
+    raise RuntimeError("no level")
+
+
+def phase10(c, r, shots, out, media_dir):
+    P = "P10."
+    c.call("project_new", {"width": 640, "height": 360, "fps": 25, "discard_changes": True})
+    v = video_track(c)
+    c.call("bin_add", {"paths": [str(media_dir / "clip1.mp4")]})
+    clip1 = next(cl["id"] for cl in c.call("bin_list")["clips"] if cl.get("path", "").endswith("clip1.mp4"))
+    ins = c.call("clip_insert", {"bin_id": clip1, "track_id": v, "position": 0})
+    a = ins["audio_track_id"]
+
+    def render(name):
+        path = out / name
+        job = c.call("render_start", {"output_path": str(path), "in": 0, "out": 30})["job"]
+        st = wait_render(c, job)
+        if not st.get("success"):
+            raise RuntimeError(f"render failed: {st}")
+        return path
+
+    base = render("p10_base.mp4")
+    l0, r0 = channel_level(base, 0), channel_level(base, 1)
+    res = c.call("track_volume", {"track_id": a, "db": -12})
+    r.check(P + "track_volume reports the level", abs(res["volume_db"] + 12) < 0.01, json.dumps(res))
+    r.check(P + "timeline_list shows it", abs(track(c, a).get("volume_db", 0) + 12) < 0.01, json.dumps(track(c, a)))
+    quiet = render("p10_quiet.mp4")
+    lq = channel_level(quiet, 0)
+    r.check(P + "rendered: 12 dB quieter", abs((l0 - lq) - 12) < 2.5, f"{l0:.1f} -> {lq:.1f} dB")
+    c.call("undo")
+    r.check(P + "track_volume is one undo step", abs(track(c, a).get("volume_db", 99)) < 0.01, json.dumps(track(c, a)))
+
+    c.call("track_pan", {"track_id": a, "pan": -1})
+    left = render("p10_left.mp4")
+    ll, lr = channel_level(left, 0), channel_level(left, 1)
+    r.check(P + "pan -1: the sound is on the left only", ll > lr + 20 and abs(ll - l0) < 6, f"before L {l0:.1f} R {r0:.1f}; after L {ll:.1f} R {lr:.1f}")
+    c.call("track_pan", {"track_id": a, "pan": 0})
+    r.check(P + "pan 0 is centre again", abs(track(c, a).get("pan", 9)) < 0.01, json.dumps(track(c, a)))
+
+    c.call("track_volume", {"master": True, "db": -6})
+    master = render("p10_master.mp4")
+    lm = channel_level(master, 0)
+    r.check(P + "master volume -6 dB", abs((l0 - lm) - 6) < 2.5, f"{l0:.1f} -> {lm:.1f} dB")
+    c.call("track_volume", {"master": True, "db": 0})
+
+    expect_error(r, P + "a video track has no mixer", lambda: c.call("track_volume", {"track_id": v, "db": -3}), "video track")
+    expect_error(r, P + "db out of range", lambda: c.call("track_volume", {"track_id": a, "db": 40}), "-100 to 24")
+    expect_error(r, P + "pan out of range", lambda: c.call("track_pan", {"track_id": a, "pan": 2}), "-1 (left) to 1")
+
+    # -- ranges -----------------------------------------------------------------
+    c.call("project_new", {"width": 640, "height": 360, "fps": 25, "discard_changes": True})
+    lower = c.call("track_add", {"kind": "video", "name": "Lower"})["track_id"]
+    upper = c.call("track_add", {"kind": "video", "name": "Upper"})["track_id"]
+    white = white_clip(c, lower, 0, 100)
+    color_clip(c, upper, 0, 100, "#000000")
+    r.check(P + "the black upper track covers the white lower one", shots.at(30) < 25)
+
+    res = c.call("multicam_select", {"track_id": lower, "in": 20, "out": 40})
+    r.check(P + "multicam_select lifts the other camera", upper in res["lifted_tracks"], json.dumps(res))
+    s10, s30, s50 = shots.at(10), shots.at(30), shots.at(50)
+    r.check(P + "rendered: the kept camera shows only in the range", s10 < 25 and s30 > 200 and s50 < 25, f"{s10:.0f} / {s30:.0f} / {s50:.0f}")
+    c.call("undo")
+    r.check(P + "multicam_select is one undo step", shots.at(30) < 25)
+    expect_error(r, P + "multicam needs a video track", lambda: c.call("multicam_select", {"track_id": 1, "in": 0, "out": 10}), "video track")
+
+    before = c.call("project_info")["duration"]
+    c.call("range_remove", {"in": 20, "out": 40, "ripple": False})
+    r.check(P + "lift leaves a gap (black at 30) and the same length",
+            shots.at(30) < 25 and c.call("project_info")["duration"] == before, f"duration {c.call('project_info')['duration']}")
+    c.call("undo")
+    c.call("range_remove", {"in": 20, "out": 40})
+    r.check(P + "extract closes the gap: 20 frames shorter", c.call("project_info")["duration"] == before - 20,
+            f"{before} -> {c.call('project_info')['duration']}")
+    c.call("undo")
+    r.check(P + "range_remove is one undo step", c.call("project_info")["duration"] == before)
+    expect_error(r, P + "out before in", lambda: c.call("range_remove", {"in": 40, "out": 20}), "after in")
+    c.call("track_set", {"track_id": upper, "locked": True})
+    expect_error(r, P + "a locked track in track_ids is refused", lambda: c.call("range_remove", {"in": 0, "out": 5, "track_ids": [upper]}), "locked")
+
+
+PHASES = {"1": phase1, "2": phase2, "3": phase3, "3b": phase3b, "4": phase4, "5": phase5, "6": phase6, "7": phase7, "8": phase8, "9": phase9, "10": phase10, "12": phase12}
 
 
 def main():

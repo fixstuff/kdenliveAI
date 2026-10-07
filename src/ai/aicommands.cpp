@@ -1470,6 +1470,10 @@ bool AiCommands::execute(const QJsonObject &command, QJsonObject &result, QStrin
         {QStringLiteral("track_add"), &AiCommands::cmdTrackAdd},
         {QStringLiteral("track_set"), &AiCommands::cmdTrackSet},
         {QStringLiteral("track_delete"), &AiCommands::cmdTrackDelete},
+        {QStringLiteral("track_volume"), &AiCommands::cmdTrackVolume},
+        {QStringLiteral("track_pan"), &AiCommands::cmdTrackPan},
+        {QStringLiteral("range_remove"), &AiCommands::cmdRangeRemove},
+        {QStringLiteral("multicam_select"), &AiCommands::cmdMulticamSelect},
         {QStringLiteral("clip_insert"), &AiCommands::cmdClipInsert},
         {QStringLiteral("clip_move"), &AiCommands::cmdClipMove},
         {QStringLiteral("clip_cut"), &AiCommands::cmdClipCut},
@@ -2599,6 +2603,165 @@ bool AiCommands::cmdTitleUpdate(const QJsonObject &command, QJsonObject &result,
 // timeline / tracks
 // ===========================================================================
 
+// ===========================================================================
+// audio mixer: track and master volume / pan
+//
+// The mixer (src/audiomixer/mixerwidget.cpp) does not use the effect stack:
+// it keeps one "volume" and one "panner" MLT filter on each audio track's
+// tractor (and on the main tractor for the master), marked internal_added
+// 237, disabled while neutral. These tools write the same filters, so the
+// mixer's state and these tools are one thing; unlike the mixer's sliders,
+// each change is an undo step.
+// ===========================================================================
+
+static std::unique_ptr<Mlt::Service> mixerService(const std::shared_ptr<TimelineItemModel> &timeline, const QJsonObject &command, QString &label,
+                                                  QString &error)
+{
+    if (command.value(QStringLiteral("master")).toBool(false)) {
+        label = QStringLiteral("master");
+        return std::make_unique<Mlt::Service>(*timeline->tractor());
+    }
+    const int trackId = command.value(QStringLiteral("track_id")).toInt(-1);
+    if (!timeline->isTrack(trackId)) {
+        error = QStringLiteral("give track_id (an audio track from timeline_list) or master: true");
+        return nullptr;
+    }
+    if (!timeline->isAudioTrack(trackId)) {
+        error = QStringLiteral("track %1 is a video track; the mixer is for audio tracks").arg(trackId);
+        return nullptr;
+    }
+    std::unique_ptr<Mlt::Producer> track(timeline->tractor()->track(timeline->getTrackMltIndex(trackId)));
+    if (!track || !track->is_valid()) {
+        error = QStringLiteral("track %1 has no MLT track").arg(trackId);
+        return nullptr;
+    }
+    label = QStringLiteral("track %1").arg(trackId);
+    return std::make_unique<Mlt::Service>(*track);
+}
+
+// The mixer's filter of this MLT service on the track, created (disabled,
+// neutral) as MixerWidget::setupFilters does when it is not there yet.
+static std::shared_ptr<Mlt::Filter> mixerFilter(Mlt::Service &service, const char *name, bool create)
+{
+    std::shared_ptr<Mlt::Filter> fallback;
+    for (int i = 0; i < service.filter_count(); ++i) {
+        std::shared_ptr<Mlt::Filter> fl(service.filter(i));
+        if (!fl || !fl->is_valid() || QString::fromUtf8(fl->get("mlt_service")) != QLatin1String(name)) {
+            continue;
+        }
+        if (fl->get_int("internal_added") == 237) {
+            return fl;
+        }
+        if (!fallback && !fl->property_exists("kdenlive_id") && !fl->property_exists("kdenlive:id")) {
+            fallback = fl;
+        }
+    }
+    if (fallback || !create) {
+        return fallback;
+    }
+    std::shared_ptr<Mlt::Filter> fl(new Mlt::Filter(pCore->getProjectProfile(), name));
+    if (!fl->is_valid()) {
+        return nullptr;
+    }
+    fl->set("internal_added", 237);
+    if (QLatin1String(name) == QLatin1String("panner")) {
+        fl->set("start", 0.5);
+    }
+    fl->set("disable", 1);
+    service.attach(*fl);
+    return fl;
+}
+
+static void describeMixer(Mlt::Service &service, QJsonObject &entry)
+{
+    std::shared_ptr<Mlt::Filter> level = mixerFilter(service, "volume", false);
+    std::shared_ptr<Mlt::Filter> pan = mixerFilter(service, "panner", false);
+    entry[QStringLiteral("volume_db")] = (level && level->get_int("disable") == 0) ? level->get_double("level") : 0.0;
+    entry[QStringLiteral("pan")] = (pan && pan->get_int("disable") == 0) ? pan->get_double("start") * 2.0 - 1.0 : 0.0;
+}
+
+// Sets one mixer filter property as an undo step: value, and disabled when
+// neutral, as the mixer does.
+static bool setMixerValue(Mlt::Service &service, const char *name, const char *property, double value, bool neutral, const QString &text,
+                          QString &error)
+{
+    std::shared_ptr<Mlt::Filter> fl = mixerFilter(service, name, true);
+    if (!fl) {
+        error = QStringLiteral("MLT has no %1 filter").arg(QString::fromLatin1(name));
+        return false;
+    }
+    const QString prop = QString::fromLatin1(property);
+    const double oldValue = fl->get_double(property);
+    const int oldDisable = fl->get_int("disable");
+    Fun redo = [fl, prop, value, neutral]() {
+        fl->set(prop.toUtf8().constData(), value);
+        fl->set("disable", neutral ? 1 : 0);
+        pCore->refreshProjectMonitorOnce();
+        return true;
+    };
+    Fun undo = [fl, prop, oldValue, oldDisable]() {
+        fl->set(prop.toUtf8().constData(), oldValue);
+        fl->set("disable", oldDisable);
+        pCore->refreshProjectMonitorOnce();
+        return true;
+    };
+    redo();
+    pCore->pushUndo(undo, redo, text);
+    return true;
+}
+
+bool AiCommands::cmdTrackVolume(const QJsonObject &command, QJsonObject &result, QString &error)
+{
+    std::shared_ptr<TimelineItemModel> timeline = currentTimeline(error);
+    if (!timeline) {
+        return false;
+    }
+    if (!command.value(QStringLiteral("db")).isDouble() || !std::isfinite(command.value(QStringLiteral("db")).toDouble())) {
+        error = QStringLiteral("db is required: the level in dB (0 is unchanged)");
+        return false;
+    }
+    const double db = command.value(QStringLiteral("db")).toDouble();
+    if (db < -100 || db > 24) {
+        error = QStringLiteral("db must be from -100 to 24");
+        return false;
+    }
+    QString label;
+    std::unique_ptr<Mlt::Service> service = mixerService(timeline, command, label, error);
+    if (!service || !setMixerValue(*service, "volume", "level", db, qFuzzyIsNull(db), QStringLiteral("Change %1 volume").arg(label), error)) {
+        return false;
+    }
+    describeMixer(*service, result);
+    return true;
+}
+
+bool AiCommands::cmdTrackPan(const QJsonObject &command, QJsonObject &result, QString &error)
+{
+    std::shared_ptr<TimelineItemModel> timeline = currentTimeline(error);
+    if (!timeline) {
+        return false;
+    }
+    if (!command.value(QStringLiteral("pan")).isDouble()) {
+        error = QStringLiteral("pan is required: -1 left, 0 centre, 1 right");
+        return false;
+    }
+    const double pan = command.value(QStringLiteral("pan")).toDouble();
+    if (!std::isfinite(pan) || pan < -1 || pan > 1) {
+        error = QStringLiteral("pan must be from -1 (left) to 1 (right)");
+        return false;
+    }
+    if (pCore->audioChannels() != 2) {
+        error = QStringLiteral("panning needs a stereo project (this one has %1 audio channels)").arg(pCore->audioChannels());
+        return false;
+    }
+    QString label;
+    std::unique_ptr<Mlt::Service> service = mixerService(timeline, command, label, error);
+    if (!service || !setMixerValue(*service, "panner", "start", (pan + 1.0) / 2.0, qFuzzyIsNull(pan), QStringLiteral("Change %1 pan").arg(label), error)) {
+        return false;
+    }
+    describeMixer(*service, result);
+    return true;
+}
+
 // A track's "hide" property is MLT's: bit 1 hides the picture, bit 2 the
 // sound. Kdenlive's own buttons (TimelineController::hideTrack) write "1"
 // for a playing audio track and "3" for a muted one, "2" for a visible video
@@ -2623,6 +2786,10 @@ static void describeTrack(const std::shared_ptr<TimelineItemModel> &timeline, in
     entry[QStringLiteral("locked")] = timeline->trackIsLocked(trackId);
     if (isAudio) {
         entry[QStringLiteral("muted")] = trackMuted(timeline, trackId);
+        if (std::unique_ptr<Mlt::Producer> track{timeline->tractor()->track(timeline->getTrackMltIndex(trackId))}) {
+            Mlt::Service service(*track);
+            describeMixer(service, entry);
+        }
     } else {
         entry[QStringLiteral("hidden")] = trackHidden(timeline, trackId);
     }
@@ -3355,6 +3522,124 @@ bool AiCommands::cmdClipTimeRemap(const QJsonObject &command, QJsonObject &resul
     result[QStringLiteral("remapped")] = true;
     result[QStringLiteral("duration")] = timeline->getClipPlaytime(clipId);
     result[QStringLiteral("keyframes")] = readRemap(timeline, clipId);
+    return true;
+}
+
+// ===========================================================================
+// ranges: lift / extract, multicam
+// ===========================================================================
+
+bool AiCommands::rangeFromCommand(const QJsonObject &command, int &in, int &out, QString &error)
+{
+    if (!resolveFrames(command, QStringLiteral("in"), QStringLiteral("in_seconds"), in, error) ||
+        !resolveFrames(command, QStringLiteral("out"), QStringLiteral("out_seconds"), out, error)) {
+        return false;
+    }
+    if (out <= in) {
+        error = QStringLiteral("out must be after in");
+        return false;
+    }
+    return true;
+}
+
+// Lift (leave a gap) or extract (close it up, a ripple delete) a range on
+// some tracks, as the timeline's zone Lift / Extract do
+// (TimelineFunctions::extractZone). All or nothing, one undo step.
+bool AiCommands::cmdRangeRemove(const QJsonObject &command, QJsonObject &result, QString &error)
+{
+    std::shared_ptr<TimelineItemModel> timeline = currentTimeline(error);
+    if (!timeline) {
+        return false;
+    }
+    int in = 0;
+    int out = 0;
+    if (!rangeFromCommand(command, in, out, error)) {
+        return false;
+    }
+    QVector<int> tracks;
+    if (command.contains(QStringLiteral("track_ids"))) {
+        for (const QJsonValue &value : command.value(QStringLiteral("track_ids")).toArray()) {
+            const int id = value.toInt(-1);
+            if (!timeline->isTrack(id)) {
+                error = QStringLiteral("unknown track id %1; nothing changed").arg(value.toVariant().toString());
+                return false;
+            }
+            if (timeline->trackIsLocked(id)) {
+                error = QStringLiteral("track %1 is locked; nothing changed").arg(id);
+                return false;
+            }
+            tracks << id;
+        }
+        if (tracks.isEmpty()) {
+            error = QStringLiteral("track_ids is empty");
+            return false;
+        }
+    } else {
+        for (int id : timeline->getAllTracksIds()) {
+            if (!timeline->trackIsLocked(id)) {
+                tracks << id;
+            }
+        }
+    }
+    const bool ripple = command.value(QStringLiteral("ripple")).toBool(true);
+    Fun undo = []() { return true; };
+    Fun redo = []() { return true; };
+    if (!TimelineFunctions::extractZoneWithUndo(timeline, tracks, QPoint(in, out), !ripple, -1, {}, undo, redo)) {
+        undo();
+        error = QStringLiteral("Kdenlive refused to remove frames %1-%2; nothing changed").arg(in).arg(out);
+        return false;
+    }
+    pCore->pushUndo(undo, redo, ripple ? QStringLiteral("Extract zone") : QStringLiteral("Lift zone"));
+    result[QStringLiteral("in")] = in;
+    result[QStringLiteral("out")] = out;
+    result[QStringLiteral("ripple")] = ripple;
+    result[QStringLiteral("duration")] = timeline->duration();
+    return true;
+}
+
+// Multicam: keep one video track's picture for a range by lifting every other
+// unlocked video track there, as the multicam tool does
+// (TimelineController::processMultitrackOperation).
+bool AiCommands::cmdMulticamSelect(const QJsonObject &command, QJsonObject &result, QString &error)
+{
+    std::shared_ptr<TimelineItemModel> timeline = currentTimeline(error);
+    if (!timeline) {
+        return false;
+    }
+    const int keep = command.value(QStringLiteral("track_id")).toInt(-1);
+    if (!timeline->isTrack(keep) || timeline->isAudioTrack(keep)) {
+        error = QStringLiteral("track_id must be a video track (the camera to keep)");
+        return false;
+    }
+    int in = 0;
+    int out = 0;
+    if (!rangeFromCommand(command, in, out, error)) {
+        return false;
+    }
+    QVector<int> tracks;
+    for (int id : timeline->getAllTracksIds()) {
+        if (id != keep && !timeline->isAudioTrack(id) && !timeline->trackIsLocked(id)) {
+            tracks << id;
+        }
+    }
+    if (tracks.isEmpty()) {
+        error = QStringLiteral("there is no other unlocked video track to cut away from");
+        return false;
+    }
+    Fun undo = []() { return true; };
+    Fun redo = []() { return true; };
+    if (!TimelineFunctions::extractZoneWithUndo(timeline, tracks, QPoint(in, out), true, -1, {}, undo, redo)) {
+        undo();
+        error = QStringLiteral("Kdenlive refused the multicam cut; nothing changed");
+        return false;
+    }
+    pCore->pushUndo(undo, redo, QStringLiteral("Multicam"));
+    QJsonArray lifted;
+    for (int id : std::as_const(tracks)) {
+        lifted << id;
+    }
+    result[QStringLiteral("kept")] = keep;
+    result[QStringLiteral("lifted_tracks")] = lifted;
     return true;
 }
 
@@ -5764,6 +6049,36 @@ QJsonArray AiCommands::toolSpecs()
 
     tools << toolSpec("track_delete", "Delete a track and everything on it. One undo step. A locked track is refused.",
                       {{"track_id", "integer", "id from timeline_list", true}});
+
+    tools << toolSpec("track_volume",
+                      "Set an audio track's (or, with master: true, the whole mix's) volume in dB, through the same "
+                      "filter the audio mixer's fader uses; 0 is unchanged. One undo step. timeline_list reports each "
+                      "audio track's volume_db and pan.",
+                      {{"track_id", "integer", "an audio track id"}, {"master", "boolean", "the master instead of a track"},
+                       {"db", "number", "-100 to 24", true}});
+
+    tools << toolSpec("track_pan",
+                      "Pan an audio track (or the master) as the mixer's balance does: -1 left, 0 centre, 1 right. Needs "
+                      "a stereo project. One undo step.",
+                      {{"track_id", "integer", "an audio track id"}, {"master", "boolean", "the master instead of a track"},
+                       {"pan", "number", "-1 to 1", true}});
+
+    tools << toolSpec("range_remove",
+                      "Remove the frames in to out from tracks (default: every unlocked track), as the timeline's zone "
+                      "Extract (ripple: true, the default: what follows moves up) or Lift (ripple: false: a gap stays) "
+                      "do. All or nothing, one undo step.",
+                      {{"in", "integer", "first frame"}, {"in_seconds", "number", "instead of in"},
+                       {"out", "integer", "frame after the last"}, {"out_seconds", "number", "instead of out"},
+                       {"track_ids", "array", "only these tracks", false, arrayOf("integer")},
+                       {"ripple", "boolean", "close the gap (default true)"}});
+
+    tools << toolSpec("multicam_select",
+                      "Multicam: show one video track (camera) for a range by lifting every other unlocked video track "
+                      "there, as the multicam tool does. Cameras are video tracks stacked over the same time. One undo "
+                      "step.",
+                      {{"track_id", "integer", "the video track to keep", true},
+                       {"in", "integer", "first frame"}, {"in_seconds", "number", "instead of in"},
+                       {"out", "integer", "frame after the last"}, {"out_seconds", "number", "instead of out"}});
 
     tools << toolSpec("clip_insert",
                       "Insert a bin clip onto a track at a position. Fails if it would overlap another clip. "
