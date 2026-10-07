@@ -38,7 +38,7 @@ Status: `todo` · `doing` · `done <commit>`.
 |---|---|---|
 | 1 | Keyframes, and reading/editing an effect after it is added | done (see Log) |
 | 2 | Changing what is already placed: compositions (params, keyframes, move, resize, delete), subtitles (edit, delete), guides (list, move, rename, delete), effect reorder (enable/disable landed in phase 1) | done (see Log) |
-| 3 | Clip speed and reverse; then time remap (keyframed speed, `requestClipTimeRemap`) | doing |
+| 3 | Clip speed and reverse (3a, done); time remap = keyframed speed (3b, todo after phase 4) | 3a done |
 | 4 | Tracks: delete, mute, hide, lock, rename; report mute | todo |
 | 5 | Groups (group/ungroup) and clip markers | todo |
 | 6 | Titles: alignment, layout, multiple lines and styles | todo |
@@ -119,9 +119,25 @@ Progress:
 - Guides: `MarkerListModel` has `removeMarker(pos)`, `editMarker(oldPos, pos,
   comment, type)`, `moveMarker`. Check for undo.
 
+## Phase 3b notes — time remap (keyframed speed)
+
+Kdenlive's Time Remap panel (`src/dialogs/timeremap.cpp`) enables it with
+`TimelineModel::requestClipTimeRemap(cid, true, undo, redo)` (public). That
+puts the producer in a chain with a `timeremap` link. Then it writes the
+link's `time_map` property directly, inside its own undo lambdas
+(`TimeRemap::updateKeyframesWithUndo`). Map format
+(`RemapView::getKeyframesData`): `"<clock time of in+frame>=<source
+seconds>;..."`. The LAST key is written one frame later (an MLT hack, read
+back with -1). The clip is resized first when the last key changes its length
+(`requestItemResize` for the clip and its split partner). Test with the ramp
+media (luma = 20 + 40 × source seconds), so the source time shown can be
+read off the pixels.
+
 ## Log
 
 Newest first. One line per landed step: what, commit, test result.
+
+- 2026-10-07 phase 3a: clip_speed (+ speed in timeline_list). features 107/107 (P1-P3), e2e 86/86, mutants 4/4.
 
 - 2026-10-07 phase 2: composition_params/_set/_keyframes/_move/_resize/_delete, effect_move, guide_list/_edit/_delete, subtitle_edit/_delete. features 92/92 (P1+P2), e2e 86/86, mutants 8/8 caught.
 

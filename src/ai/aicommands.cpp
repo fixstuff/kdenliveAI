@@ -1033,6 +1033,7 @@ bool AiCommands::execute(const QJsonObject &command, QJsonObject &result, QStrin
         {QStringLiteral("clip_cut"), &AiCommands::cmdClipCut},
         {QStringLiteral("clip_resize"), &AiCommands::cmdClipResize},
         {QStringLiteral("clip_delete"), &AiCommands::cmdClipDelete},
+        {QStringLiteral("clip_speed"), &AiCommands::cmdClipSpeed},
         {QStringLiteral("effect_list"), &AiCommands::cmdEffectList},
         {QStringLiteral("effect_add"), &AiCommands::cmdEffectAdd},
         {QStringLiteral("clip_effects"), &AiCommands::cmdClipEffects},
@@ -1637,6 +1638,7 @@ bool AiCommands::cmdTimelineList(const QJsonObject &, QJsonObject &result, QStri
                 clipEntry[QStringLiteral("out")] = timeline->getClipEnd(itemId) - 1;
                 clipEntry[QStringLiteral("duration")] = timeline->getClipPlaytime(itemId);
                 clipEntry[QStringLiteral("name")] = timeline->getClipName(itemId);
+                clipEntry[QStringLiteral("speed")] = 100.0 * timeline->getClipSpeed(itemId);
                 clips << clipEntry;
             } else if (timeline->isComposition(itemId)) {
                 QJsonObject compEntry;
@@ -1889,6 +1891,81 @@ bool AiCommands::cmdClipDelete(const QJsonObject &command, QJsonObject &result, 
     }
     pCore->pushUndo(undo, redo, deleted == 1 ? QStringLiteral("Delete clip") : QStringLiteral("Delete clips"));
     result[QStringLiteral("deleted")] = deleted;
+    return true;
+}
+
+// ===========================================================================
+// clip speed
+// ===========================================================================
+
+// Speed through TimelineModel::requestClipTimeWarp, the call the Clip Speed
+// dialog makes (TimelineController::changeItemSpeed): it takes the split
+// partner (the audio half) along, changes the clip's length, and is one undo
+// step. Its refusals are silent beyond a status-bar message, so the limits
+// the dialog enforces are checked here first, with the reason.
+bool AiCommands::cmdClipSpeed(const QJsonObject &command, QJsonObject &result, QString &error)
+{
+    std::shared_ptr<TimelineItemModel> timeline = currentTimeline(error);
+    if (!timeline) {
+        return false;
+    }
+    const int clipId = command.value(QStringLiteral("clip_id")).toInt(-1);
+    if (clipId < 0 || !timeline->isClip(clipId)) {
+        error = QStringLiteral("unknown clip_id");
+        return false;
+    }
+    if (!command.value(QStringLiteral("speed")).isDouble()) {
+        error = QStringLiteral("speed is required: a percentage, 100 = normal, 200 = twice as fast, negative = backwards");
+        return false;
+    }
+    const double speed = command.value(QStringLiteral("speed")).toDouble();
+    if (!std::isfinite(speed) || std::fabs(speed) < 0.01) {
+        error = QStringLiteral("speed must be a non-zero percentage (at least 0.01 either way)");
+        return false;
+    }
+    const ClipType::ProducerType type = timeline->getClipState(clipId).second;
+    if (type == ClipType::Color || type == ClipType::Image || type == ClipType::Text || type == ClipType::TextTemplate || type == ClipType::QText) {
+        error = QStringLiteral("clip %1 is a %2 clip: it has no fixed length, so Kdenlive cannot change its speed").arg(clipId).arg(clipTypeName(type));
+        return false;
+    }
+    const double current = timeline->getClipSpeed(clipId);
+    const int playtime = timeline->getClipPlaytime(clipId);
+    const double frames = double(playtime) * std::fabs(current) / std::fabs(speed / 100.0);
+    if (frames < 1.0) {
+        error = QStringLiteral("at %1% clip %2 would be shorter than one frame").arg(speed).arg(clipId);
+        return false;
+    }
+    const int newDuration = qMax(1, int(qRound64(frames)));
+    if (newDuration > playtime) {
+        QList<int> ids = {clipId};
+        const int partner = timeline->getClipSplitPartner(clipId);
+        if (partner > -1) {
+            ids << partner;
+        }
+        for (int id : std::as_const(ids)) {
+            const int free = timeline->getBlankSizeNearClip(id, true);
+            if (newDuration - playtime > free) {
+                error = QStringLiteral("at %1% clip %2 needs %3 frames but has room for %4 before what follows it; move or trim that. Nothing changed.")
+                            .arg(speed)
+                            .arg(id)
+                            .arg(newDuration)
+                            .arg(playtime + free);
+                return false;
+            }
+        }
+    }
+    const bool pitch = command.value(QStringLiteral("pitch_compensate")).toBool(false);
+    if (!timeline->requestClipTimeWarp(clipId, speed, pitch, true)) {
+        error = QStringLiteral("Kdenlive refused to change the speed of clip %1; nothing changed").arg(clipId);
+        return false;
+    }
+    result[QStringLiteral("clip_id")] = clipId;
+    result[QStringLiteral("speed")] = 100.0 * timeline->getClipSpeed(clipId);
+    result[QStringLiteral("duration")] = timeline->getClipPlaytime(clipId);
+    const int partner = timeline->getClipSplitPartner(clipId);
+    if (partner > -1) {
+        result[QStringLiteral("audio_clip_id")] = partner;
+    }
     return true;
 }
 
@@ -3701,6 +3778,15 @@ QJsonArray AiCommands::toolSpecs()
 
     tools << toolSpec("clip_delete", "Delete one or more timeline clips (or compositions). All or nothing, one undo step.",
                       {{"clip_ids", "array", "ids to delete", true, arrayOf("integer")}});
+
+    tools << toolSpec("clip_speed",
+                      "Change a clip's playback speed, as Kdenlive's Clip Speed dialog does: the clip's length "
+                      "changes with it (200% = half as long), its audio half follows, and a negative speed plays it "
+                      "backwards. One undo step. Refused, with the reason, for a colour/image/title clip, when the "
+                      "longer clip would not fit before what follows, or below one frame.",
+                      {{"clip_id", "integer", "id of the clip", true},
+                       {"speed", "number", "percent: 100 normal, 50 half speed, -100 reversed", true},
+                       {"pitch_compensate", "boolean", "keep the audio pitch (default false)"}});
 
     tools << toolSpec("effect_list", "Available effect ids and names.", {{"filter", "string", "case-insensitive substring filter"}});
 

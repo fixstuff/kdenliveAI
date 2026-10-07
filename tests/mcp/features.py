@@ -377,8 +377,72 @@ def phase2(c, r, shots, out, media_dir):
     c.call("undo")
     r.check(P + "subtitle_delete undoes, text intact", (0, 50, 75, "two") in subs(), json.dumps(subs()))
 
+# ---------------------------------------------------------------------------
+# Phase 3: clip speed and reverse
+# ---------------------------------------------------------------------------
 
-PHASES = {"1": phase1, "2": phase2}
+def make_ramp(path):
+    """5 s, 25 fps: luma rises 20 + 40/s (frame 0 dark, frame 124 bright), with a tone so it has audio."""
+    if path.exists():
+        return
+    subprocess.run([FFMPEG, "-nostdin", "-v", "error", "-y",
+                    "-f", "lavfi", "-i", "color=c=black:s=320x180:r=25:d=5",
+                    "-f", "lavfi", "-i", "sine=frequency=330:duration=5",
+                    "-vf", "format=yuv420p,geq=lum='20+40*T':cb=128:cr=128",
+                    "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", str(path)],
+                   check=True, timeout=60)
+
+
+def phase3(c, r, shots, out, media_dir):
+    P = "P3."
+    ramp = out / "ramp.mp4"
+    make_ramp(ramp)
+    c.call("project_new", {"width": 640, "height": 360, "fps": 25, "discard_changes": True})
+    track = video_track(c)
+    c.call("bin_add", {"paths": [str(ramp)]})
+    bin_id = next(cl["id"] for cl in c.call("bin_list")["clips"] if cl.get("path", "").endswith("ramp.mp4"))
+    ins = c.call("clip_insert", {"bin_id": bin_id, "track_id": track, "position": 0})
+    clip = ins["clip_id"]
+    audio = ins.get("audio_clip_id")
+    pos = clip_pos(c, clip)
+    r.check(P + "timeline_list reports speed 100", pos.get("speed") == 100 and pos["duration"] == 125, json.dumps(pos))
+    d0, d100 = shots.at(0), shots.at(100)
+    r.check(P + "the ramp: dark at 0, bright at 100", d0 < 45 and d100 > 160, f"{d0:.0f} / {d100:.0f}")
+
+    res = c.call("clip_speed", {"clip_id": clip, "speed": 200})
+    r.check(P + "200%: half the length", res["speed"] == 200 and res["duration"] in (62, 63), json.dumps(res))
+    if audio is not None:
+        r.check(P + "200%: the audio half follows", clip_pos(c, audio)["duration"] == res["duration"], json.dumps(clip_pos(c, audio)))
+    l30 = shots.at(30)
+    r.check(P + "200%: frame 30 shows source frame 60", 95 < l30 < 140, f"luma {l30:.0f}")
+    c.call("undo")
+    pos = clip_pos(c, clip)
+    r.check(P + "clip_speed is one undo step", pos["speed"] == 100 and pos["duration"] == 125, json.dumps(pos))
+
+    res = c.call("clip_speed", {"clip_id": clip, "speed": -100})
+    r.check(P + "-100%: reversed, same length", res["speed"] == -100 and res["duration"] == 125, json.dumps(res))
+    f0, f120 = shots.at(0), shots.at(120)
+    r.check(P + "-100%: bright first, dark last", f0 > 160 and f120 < 50, f"{f0:.0f} / {f120:.0f}")
+
+    other = white_clip(c, track, 130, 50)
+    before = clip_pos(c, clip)
+    expect_error(r, P + "50% refused when the longer clip would not fit",
+                 lambda: c.call("clip_speed", {"clip_id": clip, "speed": 50}), "has room for 130")
+    r.check(P + "that refusal changed nothing", clip_pos(c, clip) == before)
+    expect_error(r, P + "a colour clip has no speed", lambda: c.call("clip_speed", {"clip_id": other, "speed": 200}), "no fixed length")
+    expect_error(r, P + "speed 0 is refused", lambda: c.call("clip_speed", {"clip_id": clip, "speed": 0}), "non-zero")
+    expect_error(r, P + "speed is required", lambda: c.call("clip_speed", {"clip_id": clip}), "speed is required")
+    expect_error(r, P + "too fast for one frame", lambda: c.call("clip_speed", {"clip_id": clip, "speed": 1000000}), "one frame")
+
+    path = str(out / "p3.kdenlive")
+    c.call("project_save", {"path": path})
+    c.call("project_open", {"path": path, "discard_changes": True})
+    clips = [cl for t in c.call("timeline_list")["tracks"] if not t.get("audio") for cl in t.get("clips", [])]
+    rev = next((cl for cl in clips if cl["position"] == 0), {})
+    r.check(P + "reversed speed survives save and reopen", rev.get("speed") == -100 and rev.get("duration") == 125, json.dumps(rev))
+
+
+PHASES = {"1": phase1, "2": phase2, "3": phase3}
 
 
 def main():

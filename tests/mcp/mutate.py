@@ -62,6 +62,15 @@ MUTANTS = {
          "    if (!applyKeyframes(model, command, result, error)) {\n        return false;\n    }\n    result[QStringLiteral(\"composition_id\")] = compoId;",
          "    result[QStringLiteral(\"composition_id\")] = compoId;"),
     ],
+    "3": [
+        ("speed-room-unchecked", AI, "            if (newDuration - playtime > free) {", "            if (false) {"),
+        ("speed-endless-unchecked", AI,
+         "    if (type == ClipType::Color || type == ClipType::Image || type == ClipType::Text || type == ClipType::TextTemplate || type == ClipType::QText) {",
+         "    if (false) {"),
+        ("speed-as-ratio", AI, "    if (!timeline->requestClipTimeWarp(clipId, speed, pitch, true)) {",
+         "    if (!timeline->requestClipTimeWarp(clipId, speed / 100.0, pitch, true)) {"),
+        ("speed-not-listed", AI, "                clipEntry[QStringLiteral(\"speed\")] = 100.0 * timeline->getClipSpeed(itemId);\n", ""),
+    ],
 }
 
 
