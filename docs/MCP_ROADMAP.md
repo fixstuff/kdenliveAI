@@ -26,6 +26,8 @@ in the order they are being done.
    prefix, never the real install, runs the suite, restores the source
    exactly, and reinstalls the real build. Every mutant must be CAUGHT.
    Do not build or edit `src/` while it runs: it shares the build tree.
+   It runs only the phase under test (`PHASES=` on run_headless.sh). A suite
+   that dies without a summary (Kdenlive hung or crashed) counts as caught.
 5. Commit per phase. Push only when a push has been decided.
 
 Build: `nice -n 19 ninja -C build -j4 && ninja -C build install`.
@@ -42,7 +44,7 @@ Status: `todo` · `doing` · `done <commit>`.
 | 4 | Tracks: delete, mute, hide, lock, rename; report mute | done (see Log) |
 | 5 | Groups (group/ungroup) and clip markers | done (see Log) |
 | 6 | Titles: alignment, layout, multiple lines and styles | done (see Log) |
-| 7 | Bin: folders, delete, rename, clip properties, proxies | todo |
+| 7 | Bin: folders, delete, rename, clip properties, proxies | done (see Log) |
 | 8 | Project settings after creation; render options (range, custom params) | todo |
 | 9 | `otio_import` (OpenTimelineIO interchange, the external render path) | todo |
 | 10 | Audio mixer (track volume/pan), multicam, speech-to-text, object tracking and masks: each assessed, built if feasible headless | todo |
@@ -133,9 +135,33 @@ back with -1). The clip is resized first when the last key changes its length
 media (luma = 20 + 40 × source seconds), so the source time shown can be
 read off the pixels.
 
+## Phase 7 findings (Kdenlive bugs met on the way)
+
+- **A clip's description was lost on every full producer reload.** Turning
+  video off, or changing fps or autorotate, reloads the producer. Only
+  properties on `ClipController::getPassPropertiesList` survive, and
+  `kdenlive:description` was not on it. Fixed by adding it (a one-line
+  engine change); the test proves a description survives a video-off reload.
+  `video_index` is still re-derived by the reload; `set.test_image` /
+  `set.test_audio` carry the state, so `bin_clip_info` reads those
+  (`video_enabled` / `audio_enabled`).
+- **Deleting a bin clip while its load task runs deadlocks Kdenlive.**
+  `requestBinClipDeletion` holds ProjectItemModel's lock;
+  `TaskManager::discardJobs` then waits for the task, and
+  `ClipLoadTask::abort` needs the same lock (`getClipByBinID`). Caught by
+  gdb (backtraces in the session scratch; root cause written here).
+  `bin_delete` now waits for the clips to be idle (`waitClipsIdle`). The
+  GUI can still hit it by deleting a clip right after changing a property;
+  an engine fix (`abort()` must not take the model lock) is still open.
+- Turning a clip's video off does not change uses already on the timeline
+  over MCP (seen, not chased): the bin clip reloads, but the timeline clip
+  kept its picture in the test. Untested in the GUI.
+
 ## Log
 
 Newest first. One line per landed step: what, commit, test result.
+
+- 2026-10-07 phase 7: bin_folder_add/_rename/_move/_delete, bin_clip_info, bin_clip_set (Clip Properties panel changes incl. video/audio on-off), bin_proxy; bin_list gives folders. Two Kdenlive bugs found (description lost on reload: fixed in clipcontroller.cpp; delete-while-loading deadlock: avoided in bin_delete, engine fix open). features 208/208, e2e 86/86, mutants 7/7 (the idle-wait mutant hangs Kdenlive, as the gdb trace showed).
 
 - 2026-10-07 phase 6: bin_add_title with items (text: font/size/color/weight/italic/underline/align/spacing/outline/shadow, placed by x/y or h/v anchors; rect; image) + background; title_get; title_update (undoable, via Bin::slotEditClipCommand). Text measured with its font so centring is exact. Fixed: titles wrote font-weight 50 (a Qt 5 value; Qt 6 reads it as near-thinnest), now 400/700. features 176/176, e2e 86/86, mutants 6/6.
 

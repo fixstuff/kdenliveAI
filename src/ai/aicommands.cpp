@@ -6,6 +6,7 @@ SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
 #include "aicommands.h"
 
 #include "bin/bin.h"
+#include "bin/bincommands.h"
 #include "bin/clipcreator.hpp"
 #include "bin/model/markerlistmodel.hpp"
 #include "bin/model/subtitlemodel.hpp"
@@ -1384,6 +1385,13 @@ bool AiCommands::execute(const QJsonObject &command, QJsonObject &result, QStrin
         {QStringLiteral("project_info"), &AiCommands::cmdProjectInfo},
         {QStringLiteral("bin_add"), &AiCommands::cmdBinAdd},
         {QStringLiteral("bin_list"), &AiCommands::cmdBinList},
+        {QStringLiteral("bin_folder_add"), &AiCommands::cmdBinFolderAdd},
+        {QStringLiteral("bin_rename"), &AiCommands::cmdBinRename},
+        {QStringLiteral("bin_move"), &AiCommands::cmdBinMove},
+        {QStringLiteral("bin_delete"), &AiCommands::cmdBinDelete},
+        {QStringLiteral("bin_clip_info"), &AiCommands::cmdBinClipInfo},
+        {QStringLiteral("bin_clip_set"), &AiCommands::cmdBinClipSet},
+        {QStringLiteral("bin_proxy"), &AiCommands::cmdBinProxy},
         {QStringLiteral("bin_add_color"), &AiCommands::cmdBinAddColor},
         {QStringLiteral("bin_add_title"), &AiCommands::cmdBinAddTitle},
         {QStringLiteral("title_get"), &AiCommands::cmdTitleGet},
@@ -1845,9 +1853,538 @@ bool AiCommands::cmdBinList(const QJsonObject &, QJsonObject &result, QString &e
         entry[QStringLiteral("type")] = clipTypeName(clip->clipType());
         entry[QStringLiteral("duration")] = qint64(clip->frameDuration());
         entry[QStringLiteral("path")] = clip->url();
+        entry[QStringLiteral("folder_id")] = clip->parent() ? clip->parent()->clipId() : model->getRootFolder()->clipId();
         clips << entry;
     }
     result[QStringLiteral("clips")] = clips;
+    result[QStringLiteral("root_folder_id")] = model->getRootFolder()->clipId();
+    QJsonArray folders;
+    for (const std::shared_ptr<ProjectFolder> &folder : model->getFolders()) {
+        if (folder == model->getRootFolder()) {
+            continue;
+        }
+        folders << QJsonObject{{QStringLiteral("id"), folder->clipId()},
+                               {QStringLiteral("name"), folder->name()},
+                               {QStringLiteral("parent_id"), folder->parent() ? folder->parent()->clipId() : QString()}};
+    }
+    result[QStringLiteral("folders")] = folders;
+    return true;
+}
+
+// ===========================================================================
+// bin housekeeping: folders, rename, move, delete, clip properties, proxies
+// ===========================================================================
+
+// The clip-property keys bin_clip_set accepts: what Kdenlive's Clip
+// Properties panel (ClipPropertiesController) lets a person change, by the
+// same MLT/Kdenlive property names, with the kind of value each takes.
+struct ClipPropertySpec
+{
+    const char *key;
+    const char *kind; // "number", "bool", "int"
+};
+
+static const QList<ClipPropertySpec> &clipPropertySpecs()
+{
+    static const QList<ClipPropertySpec> specs = {
+        {"force_aspect_ratio", "number"}, {"force_fps", "number"},       {"force_progressive", "bool"}, {"force_tff", "bool"},
+        {"force_colorspace", "int"},      {"video_index", "int"},        {"audio_index", "int"},        {"video_delay", "number"},
+        {"autorotate", "bool"},
+    };
+    return specs;
+}
+
+// Waits (bounded) until no background job — load, thumbnail, audio
+// thumbnail, cache, proxy, analysis — is pending for these bin clips. Some
+// edits start such a job a moment after they return (a queued reload), so
+// the wait always lets the event loop run a little first. Returns false if
+// one is still running at the deadline.
+//
+// Deleting a clip while its load task runs deadlocks Kdenlive: the deletion
+// holds ProjectItemModel's lock and TaskManager::discardJobs then waits for
+// the task, whose abort() needs that same lock (ClipLoadTask::abort ->
+// getClipByBinID). Seen 2026-10-07 deleting a clip right after changing a
+// property; bin_delete waits here first.
+static bool waitClipsIdle(const QStringList &binIds, int timeoutMs)
+{
+    static const QList<AbstractTask::JOBTYPE> types = {AbstractTask::LOADJOB,  AbstractTask::THUMBJOB, AbstractTask::AUDIOTHUMBJOB,
+                                                       AbstractTask::CACHEJOB, AbstractTask::PROXYJOB, AbstractTask::ANALYSECLIPJOB};
+    auto busy = [&binIds]() {
+        for (const QString &id : binIds) {
+            const ObjectId owner(KdenliveObjectType::BinClip, id.toInt(), QUuid());
+            for (AbstractTask::JOBTYPE type : types) {
+                if (pCore->taskManager.hasPendingJob(owner, type)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+    QElapsedTimer timer;
+    timer.start();
+    while (timer.elapsed() < 250 || (busy() && timer.elapsed() < timeoutMs)) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
+    }
+    return !busy();
+}
+
+bool AiCommands::cmdBinFolderAdd(const QJsonObject &command, QJsonObject &result, QString &error)
+{
+    std::shared_ptr<ProjectItemModel> bin = currentBin(error);
+    if (!bin) {
+        return false;
+    }
+    const QString name = command.value(QStringLiteral("name")).toString().trimmed();
+    if (name.isEmpty()) {
+        error = QStringLiteral("name is required");
+        return false;
+    }
+    QString parentId = bin->getRootFolder()->clipId();
+    if (command.contains(QStringLiteral("parent_id"))) {
+        parentId = command.value(QStringLiteral("parent_id")).toVariant().toString();
+        if (!bin->getFolderByBinId(parentId)) {
+            error = QStringLiteral("parent_id %1 is not a folder (bin_list lists folders)").arg(parentId);
+            return false;
+        }
+    }
+    QString id;
+    Fun undo = []() { return true; };
+    Fun redo = []() { return true; };
+    if (!bin->requestAddFolder(id, name, parentId, undo, redo)) {
+        error = QStringLiteral("Kdenlive refused to add the folder");
+        return false;
+    }
+    pCore->pushUndo(undo, redo, QStringLiteral("Add folder"));
+    result[QStringLiteral("folder_id")] = id;
+    return true;
+}
+
+bool AiCommands::cmdBinRename(const QJsonObject &command, QJsonObject &result, QString &error)
+{
+    std::shared_ptr<ProjectItemModel> bin = currentBin(error);
+    if (!bin) {
+        return false;
+    }
+    const QString id = command.value(QStringLiteral("bin_id")).toVariant().toString();
+    const QString name = command.value(QStringLiteral("name")).toString().trimmed();
+    if (name.isEmpty()) {
+        error = QStringLiteral("name is required");
+        return false;
+    }
+    if (std::shared_ptr<ProjectFolder> folder = id.isEmpty() ? nullptr : bin->getFolderByBinId(id)) {
+        if (folder == bin->getRootFolder()) {
+            error = QStringLiteral("the root folder has no name to change");
+            return false;
+        }
+        if (!bin->requestRenameFolder(folder, name)) {
+            error = QStringLiteral("Kdenlive refused to rename folder %1").arg(id);
+            return false;
+        }
+    } else if (std::shared_ptr<ProjectClip> clip = id.isEmpty() ? nullptr : bin->getClipByBinID(id)) {
+        QMap<QString, QString> newProps{{QStringLiteral("kdenlive:clipname"), name}};
+        pCore->bin()->slotEditClipCommand(id, clip->currentProperties(newProps), newProps);
+    } else {
+        error = QStringLiteral("unknown bin_id (bin_list lists clips and folders)");
+        return false;
+    }
+    result[QStringLiteral("bin_id")] = id;
+    result[QStringLiteral("name")] = name;
+    return true;
+}
+
+bool AiCommands::cmdBinMove(const QJsonObject &command, QJsonObject &result, QString &error)
+{
+    std::shared_ptr<ProjectItemModel> bin = currentBin(error);
+    if (!bin) {
+        return false;
+    }
+    const QString folderId = command.value(QStringLiteral("folder_id")).toVariant().toString();
+    std::shared_ptr<ProjectFolder> target = folderId.isEmpty() ? nullptr : bin->getFolderByBinId(folderId);
+    if (!target) {
+        error = QStringLiteral("folder_id is not a folder (bin_list lists folders; the root is %1)").arg(bin->getRootFolder()->clipId());
+        return false;
+    }
+    const QJsonArray ids = command.value(QStringLiteral("bin_ids")).toArray();
+    if (ids.isEmpty()) {
+        error = QStringLiteral("bin_ids must be a non-empty array");
+        return false;
+    }
+    QMap<QString, std::pair<QString, QString>> clipMoves;
+    QList<std::pair<QString, QString>> folderMoves; // id, old parent
+    for (const QJsonValue &value : ids) {
+        const QString id = value.toVariant().toString();
+        std::shared_ptr<AbstractProjectItem> item = bin->getItemByBinId(id);
+        if (!item || item == bin->getRootFolder()) {
+            error = QStringLiteral("unknown bin id %1; nothing was moved").arg(id);
+            return false;
+        }
+        const QString oldParent = item->parent() ? item->parent()->clipId() : QString();
+        if (item->itemType() == AbstractProjectItem::FolderItem) {
+            // A folder cannot go inside itself or its own subfolders.
+            for (auto p = std::static_pointer_cast<AbstractProjectItem>(target); p; p = p->parent()) {
+                if (p == item) {
+                    error = QStringLiteral("folder %1 cannot move into itself; nothing was moved").arg(id);
+                    return false;
+                }
+            }
+            if (oldParent != folderId) {
+                folderMoves.append({id, oldParent});
+            }
+        } else if (item->itemType() == AbstractProjectItem::ClipItem) {
+            if (oldParent != folderId) {
+                clipMoves.insert(id, {folderId, oldParent});
+            }
+        } else {
+            error = QStringLiteral("bin id %1 is a subclip; move its clip instead. Nothing was moved").arg(id);
+            return false;
+        }
+    }
+    auto *command_ = new QUndoCommand();
+    command_->setText(QStringLiteral("Move bin items"));
+    if (!clipMoves.isEmpty()) {
+        new MoveBinClipCommand(pCore->bin(), clipMoves, command_);
+    }
+    for (const auto &move : std::as_const(folderMoves)) {
+        new MoveBinFolderCommand(pCore->bin(), move.first, move.second, folderId, command_);
+    }
+    if (command_->childCount() == 0) {
+        delete command_;
+    } else {
+        pCore->pushUndo(command_);
+    }
+    result[QStringLiteral("moved")] = int(clipMoves.size() + folderMoves.size());
+    return true;
+}
+
+bool AiCommands::cmdBinDelete(const QJsonObject &command, QJsonObject &result, QString &error)
+{
+    std::shared_ptr<ProjectItemModel> bin = currentBin(error);
+    if (!bin) {
+        return false;
+    }
+    const QJsonArray ids = command.value(QStringLiteral("bin_ids")).toArray();
+    if (ids.isEmpty()) {
+        error = QStringLiteral("bin_ids must be a non-empty array");
+        return false;
+    }
+    const bool fromTimeline = command.value(QStringLiteral("remove_from_timeline")).toBool(false);
+    const bool withContents = command.value(QStringLiteral("with_contents")).toBool(false);
+    // The checks Bin::slotDeleteClip makes before its confirmation boxes,
+    // turned into refusals that say which flag means "yes".
+    QList<std::shared_ptr<AbstractProjectItem>> items;
+    for (const QJsonValue &value : ids) {
+        const QString id = value.toVariant().toString();
+        std::shared_ptr<AbstractProjectItem> item = bin->getItemByBinId(id);
+        if (!item || item == bin->getRootFolder()) {
+            error = QStringLiteral("unknown bin id %1; nothing was deleted").arg(id);
+            return false;
+        }
+        if (item->itemType() == AbstractProjectItem::ClipItem && std::static_pointer_cast<ProjectClip>(item)->clipType() == ClipType::Timeline) {
+            error = QStringLiteral("bin id %1 is a sequence (a timeline); deleting one cannot be undone in Kdenlive and is not offered here. Nothing was deleted")
+                        .arg(id);
+            return false;
+        }
+        if (item->itemType() == AbstractProjectItem::FolderItem && item->childCount() > 0 && !withContents) {
+            error = QStringLiteral("folder %1 is not empty; pass with_contents: true to delete it with everything in it. Nothing was deleted").arg(id);
+            return false;
+        }
+        if (item->isIncludedInTimeline() && !fromTimeline) {
+            error = QStringLiteral("bin id %1 is used on the timeline; pass remove_from_timeline: true to delete those uses too. Nothing was deleted")
+                        .arg(id);
+            return false;
+        }
+        if (!items.contains(item)) {
+            items << item;
+        }
+    }
+    // Every clip that goes, including those inside doomed folders, must be
+    // idle first (see waitClipsIdle: deleting a loading clip deadlocks).
+    QStringList affected;
+    for (const QString &clipId : bin->getAllClipIds()) {
+        for (std::shared_ptr<AbstractProjectItem> p = bin->getItemByBinId(clipId); p; p = p->parent()) {
+            if (items.contains(p)) {
+                affected << clipId;
+                break;
+            }
+        }
+    }
+    if (!waitClipsIdle(affected, 15000)) {
+        error = QStringLiteral("a clip to delete is still loading or building thumbnails; retry in a moment. Nothing was deleted");
+        return false;
+    }
+    Fun undo = []() { return true; };
+    Fun redo = []() { return true; };
+    for (const auto &item : std::as_const(items)) {
+        if (!bin->requestBinClipDeletion(item, undo, redo)) {
+            undo();
+            error = QStringLiteral("Kdenlive refused to delete bin id %1 (a use of it on a locked track?); nothing was deleted").arg(item->clipId());
+            return false;
+        }
+    }
+    pCore->pushUndo(undo, redo, QStringLiteral("Delete bin clips"));
+    result[QStringLiteral("deleted")] = int(items.size());
+    return true;
+}
+
+bool AiCommands::cmdBinClipInfo(const QJsonObject &command, QJsonObject &result, QString &error)
+{
+    std::shared_ptr<ProjectItemModel> bin = currentBin(error);
+    if (!bin) {
+        return false;
+    }
+    const QString id = command.value(QStringLiteral("bin_id")).toVariant().toString();
+    std::shared_ptr<ProjectClip> clip = id.isEmpty() ? nullptr : bin->getClipByBinID(id);
+    if (!clip) {
+        error = QStringLiteral("unknown bin_id (bin_list lists clips)");
+        return false;
+    }
+    result[QStringLiteral("bin_id")] = id;
+    result[QStringLiteral("name")] = clip->clipName();
+    result[QStringLiteral("description")] = clip->getProducerProperty(QStringLiteral("kdenlive:description"));
+    result[QStringLiteral("type")] = clipTypeName(clip->clipType());
+    result[QStringLiteral("path")] = clip->url();
+    result[QStringLiteral("duration")] = qint64(clip->frameDuration());
+    result[QStringLiteral("has_video")] = clip->hasVideo();
+    result[QStringLiteral("has_audio")] = clip->hasAudio();
+    // Switched off in Clip Properties (bin_clip_set video/audio false), read
+    // as ProjectClip itself reads it (set.test_image / set.test_audio).
+    result[QStringLiteral("video_enabled")] = clip->hasVideo() && clip->getProducerIntProperty(QStringLiteral("set.test_image")) == 0;
+    result[QStringLiteral("audio_enabled")] = clip->hasAudio() && clip->getProducerIntProperty(QStringLiteral("set.test_audio")) == 0;
+    if (clip->hasVideo()) {
+        result[QStringLiteral("width")] = clip->getProducerIntProperty(QStringLiteral("meta.media.width"));
+        result[QStringLiteral("height")] = clip->getProducerIntProperty(QStringLiteral("meta.media.height"));
+        result[QStringLiteral("fps")] = clip->getOriginalFps();
+        result[QStringLiteral("video_codec")] = clip->codec(false);
+    }
+    if (clip->hasAudio()) {
+        result[QStringLiteral("audio_streams")] = clip->audioStreamsCount();
+        result[QStringLiteral("audio_codec")] = clip->codec(true);
+    }
+    const QString proxy = clip->getProducerProperty(QStringLiteral("kdenlive:proxy"));
+    result[QStringLiteral("supports_proxy")] = clip->supportsProxy();
+    result[QStringLiteral("proxy")] = proxy.length() > 2 ? QJsonValue(proxy) : QJsonValue();
+    result[QStringLiteral("proxy_ready")] = clip->hasProxy() && QFileInfo::exists(proxy) && clip->statusReady();
+    result[QStringLiteral("used_on_timeline")] = clip->isIncludedInTimeline();
+    result[QStringLiteral("folder_id")] = clip->parent() ? clip->parent()->clipId() : QString();
+    QJsonObject props;
+    for (const ClipPropertySpec &spec : clipPropertySpecs()) {
+        const QString key = QString::fromLatin1(spec.key);
+        if (clip->hasProducerProperty(key)) {
+            props[key] = clip->getProducerProperty(key);
+        }
+    }
+    result[QStringLiteral("properties")] = props;
+    return true;
+}
+
+bool AiCommands::cmdBinClipSet(const QJsonObject &command, QJsonObject &result, QString &error)
+{
+    std::shared_ptr<ProjectItemModel> bin = currentBin(error);
+    if (!bin) {
+        return false;
+    }
+    const QString id = command.value(QStringLiteral("bin_id")).toVariant().toString();
+    std::shared_ptr<ProjectClip> clip = id.isEmpty() ? nullptr : bin->getClipByBinID(id);
+    if (!clip) {
+        error = QStringLiteral("unknown bin_id (bin_list lists clips)");
+        return false;
+    }
+    QMap<QString, QString> newProps;
+    if (command.contains(QStringLiteral("name"))) {
+        const QString name = command.value(QStringLiteral("name")).toString().trimmed();
+        if (name.isEmpty()) {
+            error = QStringLiteral("name cannot be empty");
+            return false;
+        }
+        newProps.insert(QStringLiteral("kdenlive:clipname"), name);
+    }
+    if (command.contains(QStringLiteral("description"))) {
+        newProps.insert(QStringLiteral("kdenlive:description"), command.value(QStringLiteral("description")).toString());
+    }
+    if (command.contains(QStringLiteral("duration")) || command.contains(QStringLiteral("duration_seconds"))) {
+        const ClipType::ProducerType type = clip->clipType();
+        if (type != ClipType::Color && type != ClipType::Image && type != ClipType::Text && type != ClipType::TextTemplate && type != ClipType::QText) {
+            error = QStringLiteral("only a colour, image or title clip has a length to set; %1 is a %2 clip").arg(id, clipTypeName(type));
+            return false;
+        }
+        int duration = 0;
+        if (!resolveFrames(command, QStringLiteral("duration"), QStringLiteral("duration_seconds"), duration, error)) {
+            return false;
+        }
+        if (duration < 1) {
+            error = QStringLiteral("duration must be at least one frame");
+            return false;
+        }
+        // What the panel writes for a still's length (ClipPropertiesController).
+        newProps.insert(QStringLiteral("out"), clip->framesToTime(duration - 1));
+        newProps.insert(QStringLiteral("kdenlive:duration"), clip->framesToTime(duration));
+        newProps.insert(QStringLiteral("length"), QString::number(duration));
+    }
+    // Video and audio on/off: the panel's two toggles each write several
+    // properties together (ClipPropertiesController), and so does this.
+    for (const QString &field : {QStringLiteral("video"), QStringLiteral("audio")}) {
+        if (!command.contains(field)) {
+            continue;
+        }
+        if (!command.value(field).isBool()) {
+            error = QStringLiteral("%1 takes true or false").arg(field);
+            return false;
+        }
+        const bool on = command.value(field).toBool();
+        if (field == QLatin1String("video")) {
+            int stream = -1;
+            if (on) {
+                const int count = clip->getProducerIntProperty(QStringLiteral("meta.media.nb_streams"));
+                for (int i = 0; i < count && stream < 0; ++i) {
+                    if (clip->getProducerProperty(QStringLiteral("meta.media.%1.stream.type").arg(i)) == QLatin1String("video")) {
+                        stream = i;
+                    }
+                }
+                if (stream < 0) {
+                    error = QStringLiteral("bin clip %1 has no video stream to turn on").arg(id);
+                    return false;
+                }
+            }
+            newProps.insert(QStringLiteral("video_index"), QString::number(stream));
+            newProps.insert(QStringLiteral("set.test_image"), on ? QStringLiteral("0") : QStringLiteral("1"));
+        } else {
+            const QMap<int, QString> streams = clip->audioStreams();
+            if (on && streams.isEmpty()) {
+                error = QStringLiteral("bin clip %1 has no audio stream to turn on").arg(id);
+                return false;
+            }
+            newProps.insert(QStringLiteral("kdenlive:active_streams"), on ? QString() : QStringLiteral("-1"));
+            newProps.insert(QStringLiteral("audio_index"), QString::number(on ? streams.firstKey() : -1));
+            if (on) {
+                newProps.insert(QStringLiteral("astream"), QStringLiteral("0"));
+            }
+            newProps.insert(QStringLiteral("set.test_audio"), on ? QStringLiteral("0") : QStringLiteral("1"));
+        }
+    }
+    const QJsonObject props = command.value(QStringLiteral("properties")).toObject();
+    for (auto it = props.constBegin(); it != props.constEnd(); ++it) {
+        const ClipPropertySpec *spec = nullptr;
+        for (const ClipPropertySpec &s : clipPropertySpecs()) {
+            if (it.key() == QLatin1String(s.key)) {
+                spec = &s;
+            }
+        }
+        if (!spec) {
+            QStringList keys;
+            for (const ClipPropertySpec &s : clipPropertySpecs()) {
+                keys << QString::fromLatin1(s.key);
+            }
+            error = QStringLiteral("property \"%1\" is not one bin_clip_set changes; these are: %2").arg(it.key(), keys.join(QStringLiteral(", ")));
+            return false;
+        }
+        const QString kind = QString::fromLatin1(spec->kind);
+        const QJsonValue v = it.value();
+        if (v.isNull()) {
+            // null: back to the clip's own value (the panel's unchecked box).
+            newProps.insert(it.key(), QString());
+        } else if (kind == QLatin1String("bool")) {
+            if (!v.isBool()) {
+                error = QStringLiteral("%1 takes true, false or null").arg(it.key());
+                return false;
+            }
+            newProps.insert(it.key(), v.toBool() ? QStringLiteral("1") : QStringLiteral("0"));
+        } else if (kind == QLatin1String("int")) {
+            if (!v.isDouble() || v.toDouble() != std::floor(v.toDouble())) {
+                error = QStringLiteral("%1 takes a whole number or null").arg(it.key());
+                return false;
+            }
+            newProps.insert(it.key(), QString::number(v.toInt()));
+        } else {
+            if (!v.isDouble() || !std::isfinite(v.toDouble()) || (it.key() != QLatin1String("video_delay") && v.toDouble() <= 0)) {
+                error = QStringLiteral("%1 takes a %2number or null").arg(it.key(), it.key() == QLatin1String("video_delay") ? QString() : QStringLiteral("positive "));
+                return false;
+            }
+            newProps.insert(it.key(), QString::number(v.toDouble(), 'g', 12));
+        }
+    }
+    if (newProps.isEmpty()) {
+        error = QStringLiteral("give name, description, duration, video, audio or properties");
+        return false;
+    }
+    QMap<QString, QString> oldProps = clip->currentProperties(newProps);
+    pCore->bin()->slotEditClipCommand(id, oldProps, newProps);
+    // Most of these properties make ProjectClip::setProperties reload the
+    // producer in a background load task; the timeline shows the old
+    // picture until it is done. Wait for it (bounded), so the next command
+    // sees the change.
+    waitClipsIdle({id}, 15000);
+    result[QStringLiteral("bin_id")] = id;
+    result[QStringLiteral("changed")] = QJsonArray::fromStringList(newProps.keys());
+    return true;
+}
+
+bool AiCommands::cmdBinProxy(const QJsonObject &command, QJsonObject &result, QString &error)
+{
+    std::shared_ptr<ProjectItemModel> bin = currentBin(error);
+    KdenliveDoc *doc = currentDoc(error);
+    if (!bin || !doc) {
+        return false;
+    }
+    if (!command.value(QStringLiteral("enabled")).isBool()) {
+        error = QStringLiteral("enabled (true or false) is required");
+        return false;
+    }
+    const bool enable = command.value(QStringLiteral("enabled")).toBool();
+    const QJsonArray ids = command.value(QStringLiteral("bin_ids")).toArray();
+    if (ids.isEmpty()) {
+        error = QStringLiteral("bin_ids must be a non-empty array");
+        return false;
+    }
+    QList<std::shared_ptr<ProjectClip>> clips;
+    for (const QJsonValue &value : ids) {
+        const QString id = value.toVariant().toString();
+        std::shared_ptr<ProjectClip> clip = id.isEmpty() ? nullptr : bin->getClipByBinID(id);
+        if (!clip) {
+            error = QStringLiteral("unknown bin id %1; nothing changed").arg(id);
+            return false;
+        }
+        if (!clip->supportsProxy()) {
+            error = QStringLiteral("bin clip %1 (%2) cannot have a proxy; nothing changed").arg(id, clipTypeName(clip->clipType()));
+            return false;
+        }
+        clips << clip;
+    }
+    // With an explicit clip list KdenliveDoc::slotProxyCurrentItem asks
+    // nothing (its alpha-channel question is only for the bin selection).
+    doc->slotProxyCurrentItem(enable, clips);
+    QJsonArray states;
+    if (enable) {
+        // Proxy generation is a background job; wait for each file, bounded.
+        const int timeoutMs = qMax(0, command.contains(QStringLiteral("timeout_ms")) ? command.value(QStringLiteral("timeout_ms")).toInt() : 120000);
+        QElapsedTimer timer;
+        timer.start();
+        auto pending = [&clips]() {
+            for (const auto &clip : std::as_const(clips)) {
+                // Ready means the clip's producer has switched to the proxy
+                // (ClipController::hasProxy), not just that the file exists:
+                // until then Kdenlive would skip a request to drop it.
+                if (!clip->hasProxy() || !clip->statusReady()) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        while (pending() && timer.elapsed() < timeoutMs) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 100);
+        }
+    }
+    bool allDone = true;
+    for (const auto &clip : std::as_const(clips)) {
+        const QString proxy = clip->getProducerProperty(QStringLiteral("kdenlive:proxy"));
+        const bool ready = clip->hasProxy() && QFileInfo::exists(proxy);
+        allDone = allDone && (enable ? ready : !ready);
+        states << QJsonObject{{QStringLiteral("bin_id"), clip->clipId()}, {QStringLiteral("proxy"), ready ? QJsonValue(proxy) : QJsonValue()}};
+    }
+    if (enable && !allDone) {
+        error = QStringLiteral("proxies were requested but not all were ready in time; bin_clip_info shows when they are");
+        return false;
+    }
+    result[QStringLiteral("clips")] = states;
     return true;
 }
 
@@ -4417,7 +4954,55 @@ QJsonArray AiCommands::toolSpecs()
                       {{"paths", "array", "absolute file paths to add", true, arrayOf("string")},
                        {"timeout_ms", "integer", "how long to wait for readiness (default 15000)"}});
 
-    tools << toolSpec("bin_list", "Every clip in the project bin: id, name, type, duration (frames), path.", {});
+    tools << toolSpec("bin_list",
+                      "Every clip in the project bin (id, name, type, duration in frames, path, folder_id), the folders "
+                      "(id, name, parent_id) and the root folder's id.",
+                      {});
+
+    tools << toolSpec("bin_folder_add", "Add a bin folder, in the root or inside parent_id. One undo step.",
+                      {{"name", "string", "folder name", true}, {"parent_id", "string", "a folder id from bin_list (default: the root)"}});
+
+    tools << toolSpec("bin_rename", "Rename a bin clip or folder. One undo step.",
+                      {{"bin_id", "string", "a clip or folder id from bin_list", true}, {"name", "string", "the new name", true}});
+
+    tools << toolSpec("bin_move", "Move bin clips and folders into a folder (a folder never into itself). All or nothing, one undo step.",
+                      {{"bin_ids", "array", "clip and folder ids", true, arrayOf("string")},
+                       {"folder_id", "string", "the target folder (root_folder_id for the top level)", true}});
+
+    tools << toolSpec("bin_delete",
+                      "Delete bin clips and folders, all or nothing, one undo step. Where Kdenlive would ask first, "
+                      "this refuses unless told: remove_from_timeline for a clip used on the timeline (its uses go "
+                      "too), with_contents for a folder that is not empty. A sequence is never deleted here.",
+                      {{"bin_ids", "array", "clip and folder ids", true, arrayOf("string")},
+                       {"remove_from_timeline", "boolean", "also delete the clips' uses on the timeline"},
+                       {"with_contents", "boolean", "delete non-empty folders with everything in them"}});
+
+    tools << toolSpec("bin_clip_info",
+                      "One bin clip in detail: type, path, duration, picture size, fps, codecs, audio streams, proxy "
+                      "state, whether the timeline uses it, its folder, and the clip properties bin_clip_set changes.",
+                      {{"bin_id", "string", "id from bin_list", true}});
+
+    tools << toolSpec("bin_clip_set",
+                      "Change a bin clip as its Clip Properties panel does, one undo step: name, description, the length "
+                      "of a colour/image/title clip, video / audio on or off (the panel's two toggles), and properties: "
+                      "force_aspect_ratio, force_fps (numbers), force_progressive, force_tff, autorotate (true/false), "
+                      "force_colorspace (601, 709, 240), video_index, audio_index (whole numbers), video_delay "
+                      "(seconds). null puts a property back to the clip's own value.",
+                      {{"bin_id", "string", "id from bin_list", true},
+                       {"name", "string", "new name"},
+                       {"description", "string", "the clip's description"},
+                       {"duration", "integer", "length in frames (colour, image or title clips)"},
+                       {"duration_seconds", "number", "instead of duration"},
+                       {"video", "boolean", "false turns the clip's picture off, true back on"},
+                       {"audio", "boolean", "false turns the clip's sound off, true back on"},
+                       {"properties", "object", "property -> value", false, objectSchema()}});
+
+    tools << toolSpec("bin_proxy",
+                      "Make (enabled: true) or drop proxy clips, the lighter stand-ins Kdenlive edits with while rendering "
+                      "from the originals. Waits for each proxy file, bounded by timeout_ms.",
+                      {{"bin_ids", "array", "clip ids", true, arrayOf("string")},
+                       {"enabled", "boolean", "true to make proxies, false to drop them", true},
+                       {"timeout_ms", "integer", "how long to wait for proxy files (default 120000)"}});
 
     tools << toolSpec("bin_add_color",
                       "Add a solid color clip to the bin.",

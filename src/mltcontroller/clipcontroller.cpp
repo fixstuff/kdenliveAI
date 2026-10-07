@@ -445,7 +445,11 @@ const char *ClipController::getPassPropertiesList(bool passLength)
                         "progressive,force_tff,threads,"
                         "force_"
                         "colorspace,set.force_full_luma,templatetext,file_hash,autorotate,disable_exif,xmldata,vstream,astream,set.test_image,set."
-                        "test_audio,ttl,kdenlive:tags,kdenlive:markers,kdenlive:masks,kdenlive:rating";
+                        "test_audio,ttl,kdenlive:tags,kdenlive:markers,kdenlive:masks,kdenlive:rating,"
+                        // kdenliveAI: a clip's description was lost on every full
+                        // producer reload (turning video off, changing fps...),
+                        // since it was not passed on (found 2026-10-07).
+                        "kdenlive:description";
     if (passLength) {
         props.append(",length");
     }

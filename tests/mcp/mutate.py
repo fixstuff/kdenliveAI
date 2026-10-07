@@ -104,6 +104,18 @@ MUTANTS = {
         ("title-background-ignored", AI, "              .arg(background);", "              .arg(QStringLiteral(\"0,0,0,0\"));"),
         ("title-rect-fill-ignored", AI, "               .arg(fill);", "               .arg(QStringLiteral(\"0,0,0,0\"));"),
     ],
+    "7": [
+        ("folder-cycle-unchecked", AI, "                if (p == item) {", "                if (false) {"),
+        ("delete-used-unchecked", AI, "        if (item->isIncludedInTimeline() && !fromTimeline) {", "        if (false) {"),
+        ("bin-move-backwards", AI, "                clipMoves.insert(id, {folderId, oldParent});", "                clipMoves.insert(id, {oldParent, folderId});"),
+        ("video-off-index-only", AI,
+         "            newProps.insert(QStringLiteral(\"set.test_image\"), on ? QStringLiteral(\"0\") : QStringLiteral(\"1\"));\n", ""),
+        ("description-not-passed", "src/mltcontroller/clipcontroller.cpp",
+         "kdenlive:rating,\"\n", "kdenlive:rating\"\n"),
+        ("proxy-ready-on-file", AI, "                if (!clip->hasProxy() || !clip->statusReady()) {",
+         "                if (!QFileInfo::exists(clip->getProducerProperty(QStringLiteral(\"kdenlive:proxy\")))) {"),
+        ("delete-without-idle-wait", AI, "    if (!waitClipsIdle(affected, 15000)) {", "    if (affected.isEmpty() && affected.size() > 0) {"),
+    ],
 }
 
 
@@ -141,12 +153,20 @@ def main():
                 survived += 1
                 continue
             subprocess.run(["cmake", "--install", "build", "--prefix", str(prefix)], cwd=REPO, capture_output=True, check=True)
-            env = dict(os.environ, SUITE="features")
+            env = dict(os.environ, SUITE="features", PHASES=phase)
             t = subprocess.run(["timeout", "900", str(REPO / "tests/mcp/run_headless.sh"), str(scratch / f"w-{name}"), str(prefix)],
                                cwd=REPO, capture_output=True, text=True, env=env)
             fails = [line for line in t.stdout.splitlines() if line.startswith("FAIL")]
-            verdict = "CAUGHT" if t.returncode != 0 and fails else "SURVIVED"
-            if verdict == "SURVIVED":
+            finished = any(line.endswith(" passed") for line in t.stdout.splitlines())
+            if t.returncode == 2 and not finished and not fails:
+                verdict = "SETUP-ERROR"  # run_headless refused to start (port busy, no install)
+            elif t.returncode != 0 and (fails or not finished):
+                # No summary means the instance hung or crashed mid-suite:
+                # the mutant broke Kdenlive itself, which counts as caught.
+                verdict = "CAUGHT" if fails else "CAUGHT (suite aborted: hang or crash)"
+            else:
+                verdict = "SURVIVED"
+            if not verdict.startswith("CAUGHT"):
                 survived += 1
             log(f"{name}: {verdict} rc={t.returncode} fails={len(fails)}")
             for line in fails[:5]:

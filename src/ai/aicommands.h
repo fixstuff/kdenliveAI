@@ -91,6 +91,13 @@ private:
 
     static bool cmdBinAdd(const QJsonObject &command, QJsonObject &result, QString &error);
     static bool cmdBinList(const QJsonObject &command, QJsonObject &result, QString &error);
+    static bool cmdBinFolderAdd(const QJsonObject &command, QJsonObject &result, QString &error);
+    static bool cmdBinRename(const QJsonObject &command, QJsonObject &result, QString &error);
+    static bool cmdBinMove(const QJsonObject &command, QJsonObject &result, QString &error);
+    static bool cmdBinDelete(const QJsonObject &command, QJsonObject &result, QString &error);
+    static bool cmdBinClipInfo(const QJsonObject &command, QJsonObject &result, QString &error);
+    static bool cmdBinClipSet(const QJsonObject &command, QJsonObject &result, QString &error);
+    static bool cmdBinProxy(const QJsonObject &command, QJsonObject &result, QString &error);
     static bool cmdBinAddColor(const QJsonObject &command, QJsonObject &result, QString &error);
     static bool cmdBinAddTitle(const QJsonObject &command, QJsonObject &result, QString &error);
     static bool cmdTitleGet(const QJsonObject &command, QJsonObject &result, QString &error);

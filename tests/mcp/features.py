@@ -719,8 +719,112 @@ def phase6(c, r, shots, out, media_dir):
                  lambda: c.call("title_update", {"bin_id": bin_id, "items": [dict(word, color="nope")]}), "color must be")
     r.check(P + "that refusal changed nothing", 'alignment="4"' in c.call("title_get", {"bin_id": bin_id})["xml"])
 
+# ---------------------------------------------------------------------------
+# Phase 7: bin housekeeping
+# ---------------------------------------------------------------------------
 
-PHASES = {"1": phase1, "2": phase2, "3": phase3, "4": phase4, "5": phase5, "6": phase6}
+def bin_entry(c, bin_id):
+    return next((cl for cl in c.call("bin_list")["clips"] if cl["id"] == bin_id), None)
+
+
+def phase7(c, r, shots, out, media_dir):
+    P = "P7."
+    c.call("project_new", {"width": 640, "height": 360, "fps": 25, "discard_changes": True})
+    v = video_track(c)
+    c.call("bin_add", {"paths": [str(media_dir / "clip1.mp4"), str(media_dir / "clip2.mp4")]})
+    clips = {cl["path"].rsplit("/", 1)[-1]: cl["id"] for cl in c.call("bin_list")["clips"] if cl.get("path")}
+    c1, c2 = clips["clip1.mp4"], clips["clip2.mp4"]
+    listed = c.call("bin_list")
+    root = listed.get("root_folder_id")
+    r.check(P + "bin_list gives folders and each clip's folder", root is not None and bin_entry(c, c1).get("folder_id") == root,
+            json.dumps({k: listed.get(k) for k in ("root_folder_id", "folders")}))
+
+    # -- folders, move, rename -------------------------------------------------
+    f1 = c.call("bin_folder_add", {"name": "Footage"})["folder_id"]
+    f2 = c.call("bin_folder_add", {"name": "Inner", "parent_id": f1})["folder_id"]
+    folders = {f["id"]: f for f in c.call("bin_list")["folders"]}
+    r.check(P + "bin_folder_add, nested", folders.get(f1, {}).get("name") == "Footage" and folders.get(f2, {}).get("parent_id") == f1, json.dumps(folders))
+    c.call("bin_move", {"bin_ids": [c1, c2], "folder_id": f2})
+    r.check(P + "bin_move clips into a folder", bin_entry(c, c1)["folder_id"] == f2 and bin_entry(c, c2)["folder_id"] == f2)
+    c.call("undo")
+    r.check(P + "bin_move is one undo step", bin_entry(c, c1)["folder_id"] == root and bin_entry(c, c2)["folder_id"] == root)
+    c.call("redo")
+    expect_error(r, P + "a folder cannot move into itself", lambda: c.call("bin_move", {"bin_ids": [f1], "folder_id": f2}), "into itself")
+    expect_error(r, P + "bin_move to a clip is refused", lambda: c.call("bin_move", {"bin_ids": [c2], "folder_id": c1}), "not a folder")
+    c.call("bin_rename", {"bin_id": c1, "name": "Opening shot"})
+    c.call("bin_rename", {"bin_id": f1, "name": "Rushes"})
+    folders = {f["id"]: f for f in c.call("bin_list")["folders"]}
+    r.check(P + "bin_rename a clip and a folder", bin_entry(c, c1)["name"] == "Opening shot" and folders[f1]["name"] == "Rushes")
+    c.call("undo")
+    c.call("undo")
+    folders = {f["id"]: f for f in c.call("bin_list")["folders"]}
+    r.check(P + "each rename is one undo step", bin_entry(c, c1)["name"] == "clip1.mp4" and folders[f1]["name"] == "Footage",
+            json.dumps([bin_entry(c, c1), folders[f1]]))
+
+    # -- clip info and properties ---------------------------------------------
+    info = c.call("bin_clip_info", {"bin_id": c1})
+    r.check(P + "bin_clip_info", info["type"] == "av" and info["width"] == 640 and info["height"] == 360 and info["duration"] == 125
+            and info["has_audio"] and info["supports_proxy"], json.dumps(info)[:300])
+    c.call("bin_clip_set", {"bin_id": c1, "description": "first"})
+    r.check(P + "bin_clip_set: description", c.call("bin_clip_info", {"bin_id": c1})["description"] == "first")
+    c.call("bin_clip_set", {"bin_id": c1, "video": False})
+    info = c.call("bin_clip_info", {"bin_id": c1})
+    r.check(P + "bin_clip_set: video off", info["video_enabled"] is False and info["audio_enabled"] is True, json.dumps(info)[:200])
+    r.check(P + "the description survives the reload that video off causes", info["description"] == "first", json.dumps(info)[:200])
+    c.call("undo")
+    # Undo reloads the clip in the background, as the change itself did.
+    deadline = time.time() + 15
+    while time.time() < deadline and c.call("bin_clip_info", {"bin_id": c1})["video_enabled"] is not True:
+        time.sleep(0.5)
+    r.check(P + "bin_clip_set is one undo step", c.call("bin_clip_info", {"bin_id": c1})["video_enabled"] is True)
+    c.call("bin_clip_set", {"bin_id": c1, "audio": False})
+    info = c.call("bin_clip_info", {"bin_id": c1})
+    r.check(P + "bin_clip_set: audio off", info["audio_enabled"] is False and info["video_enabled"] is True, json.dumps(info)[:200])
+    c.call("bin_clip_set", {"bin_id": c1, "audio": True})
+    r.check(P + "bin_clip_set: audio back on", c.call("bin_clip_info", {"bin_id": c1})["audio_enabled"] is True)
+    c.call("bin_clip_set", {"bin_id": c1, "properties": {"force_aspect_ratio": 2.0}})
+    r.check(P + "bin_clip_set: a property", c.call("bin_clip_info", {"bin_id": c1})["properties"].get("force_aspect_ratio") == "2")
+    c.call("bin_clip_set", {"bin_id": c1, "properties": {"force_aspect_ratio": None}})
+    r.check(P + "null puts it back", not c.call("bin_clip_info", {"bin_id": c1})["properties"].get("force_aspect_ratio"))
+    c.call("clip_insert", {"bin_id": c1, "track_id": v, "position": 0})
+    expect_error(r, P + "bin_clip_set refuses an unknown property", lambda: c.call("bin_clip_set", {"bin_id": c1, "properties": {"resource": "/x"}}),
+                 "not one bin_clip_set changes")
+    expect_error(r, P + "bin_clip_set checks value kinds", lambda: c.call("bin_clip_set", {"bin_id": c1, "properties": {"force_fps": "fast"}}),
+                 "positive number")
+    expect_error(r, P + "a video clip has no settable length", lambda: c.call("bin_clip_set", {"bin_id": c1, "duration": 10}), "only a colour")
+    color = c.call("bin_add_color", {"color": "#ffffff", "duration": 50})["bin_id"]
+    c.call("bin_clip_set", {"bin_id": color, "duration": 80})
+    r.check(P + "bin_clip_set: a colour clip's length", c.call("bin_clip_info", {"bin_id": color})["duration"] == 80)
+
+    # -- proxies ----------------------------------------------------------------
+    res = c.call("bin_proxy", {"bin_ids": [c2], "enabled": True, "timeout_ms": 120000})
+    info = c.call("bin_clip_info", {"bin_id": c2})
+    proxy = info.get("proxy")
+    r.check(P + "bin_proxy makes a proxy file", bool(proxy) and Path(proxy).exists() and info["proxy_ready"], json.dumps(res))
+    c.call("bin_proxy", {"bin_ids": [c2], "enabled": False})
+    r.check(P + "bin_proxy enabled false drops it", c.call("bin_clip_info", {"bin_id": c2}).get("proxy") is None)
+    expect_error(r, P + "a colour clip has no proxy", lambda: c.call("bin_proxy", {"bin_ids": [color], "enabled": True}), "cannot have a proxy")
+
+    # -- delete -------------------------------------------------------------------
+    expect_error(r, P + "a clip on the timeline needs remove_from_timeline", lambda: c.call("bin_delete", {"bin_ids": [c1]}), "remove_from_timeline")
+    expect_error(r, P + "a folder with contents needs with_contents", lambda: c.call("bin_delete", {"bin_ids": [f1]}), "with_contents")
+    expect_error(r, P + "bin_delete is all or nothing", lambda: c.call("bin_delete", {"bin_ids": [color, "nope"]}), "nothing was deleted")
+    r.check(P + "those refusals deleted nothing", bin_entry(c, color) is not None and bin_entry(c, c1) is not None)
+    c.call("bin_delete", {"bin_ids": [c1], "remove_from_timeline": True})
+    on_tl = [cl for t in c.call("timeline_list")["tracks"] for cl in t.get("clips", [])]
+    r.check(P + "bin_delete removes the clip and its timeline uses", bin_entry(c, c1) is None and not on_tl, json.dumps(on_tl)[:200])
+    c.call("undo")
+    on_tl = [cl for t in c.call("timeline_list")["tracks"] for cl in t.get("clips", [])]
+    r.check(P + "bin_delete undoes, timeline uses too", bin_entry(c, c1) is not None and len(on_tl) == 2, json.dumps(on_tl)[:200])
+    # f1 holds f2, which holds both clips; clip1 is on the timeline, so both flags.
+    c.call("bin_delete", {"bin_ids": [f1], "with_contents": True, "remove_from_timeline": True})
+    r.check(P + "a folder deleted with its contents", bin_entry(c, c1) is None and bin_entry(c, c2) is None
+            and f1 not in {f["id"] for f in c.call("bin_list")["folders"]})
+    seq = next(cl["id"] for cl in c.call("bin_list")["clips"] if cl["type"] == "sequence")
+    expect_error(r, P + "the sequence is not deleted", lambda: c.call("bin_delete", {"bin_ids": [seq]}), "sequence")
+
+
+PHASES = {"1": phase1, "2": phase2, "3": phase3, "4": phase4, "5": phase5, "6": phase6, "7": phase7}
 
 
 def main():
@@ -739,7 +843,7 @@ def main():
     for key in args.phases.split(","):
         try:
             PHASES[key](c, r, shots, out, Path(args.media_dir))
-        except (ToolError, RuntimeError, KeyError, StopIteration, TypeError) as e:
+        except Exception as e:  # noqa: BLE001 - a hung or dead instance must still give a summary
             r.bad(f"P{key}. section aborted", f"{type(e).__name__}: {e}")
     return 0 if r.summary() else 1
 
