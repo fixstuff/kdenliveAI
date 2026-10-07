@@ -121,6 +121,7 @@ private:
     static bool cmdClipResize(const QJsonObject &command, QJsonObject &result, QString &error);
     static bool cmdClipDelete(const QJsonObject &command, QJsonObject &result, QString &error);
     static bool cmdClipSpeed(const QJsonObject &command, QJsonObject &result, QString &error);
+    static bool cmdClipTimeRemap(const QJsonObject &command, QJsonObject &result, QString &error);
 
     static bool cmdEffectList(const QJsonObject &command, QJsonObject &result, QString &error);
     static bool cmdEffectAdd(const QJsonObject &command, QJsonObject &result, QString &error);

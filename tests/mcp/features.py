@@ -1049,8 +1049,73 @@ def phase12(c, r, shots, out, media_dir):
     r.check(P + "the key press did not act during the command (edit and guide both intact)", desc == "pumping" and guides() == [20],
             f"description {desc!r}, guides {guides()}")
 
+# ---------------------------------------------------------------------------
+# Phase 3b: time remap (keyframed speed)
+# ---------------------------------------------------------------------------
 
-PHASES = {"1": phase1, "2": phase2, "3": phase3, "4": phase4, "5": phase5, "6": phase6, "7": phase7, "8": phase8, "9": phase9, "12": phase12}
+def phase3b(c, r, shots, out, media_dir):
+    P = "P3b."
+    ramp = out / "ramp.mp4"
+    make_ramp(ramp)  # luma = 20 + 40 x source seconds; 25 fps, 125 frames
+    c.call("project_new", {"width": 640, "height": 360, "fps": 25, "discard_changes": True})
+    track = video_track(c)
+    c.call("bin_add", {"paths": [str(ramp)]})
+    bin_id = next(cl["id"] for cl in c.call("bin_list")["clips"] if cl.get("path", "").endswith("ramp.mp4"))
+    ins = c.call("clip_insert", {"bin_id": bin_id, "track_id": track, "position": 0})
+    clip = ins["clip_id"]
+    audio = ins.get("audio_clip_id")
+
+    def luma_at_source(frame):
+        return 20 + 40 * frame / 25
+
+    # Twice as fast over the first 50 output frames.
+    res = c.call("clip_time_remap", {"clip_id": clip, "keyframes": [{"frame": 0, "source_frame": 0}, {"frame": 49, "source_frame": 98}]})
+    r.check(P + "remapped: the clip is 50 frames", res["duration"] == 50 and res["remapped"] is True, json.dumps(res))
+    r.check(P + "the map reads back", [(k["frame"], k["source_frame"]) for k in res["keyframes"]] == [(0, 0), (49, 98)], json.dumps(res["keyframes"]))
+    if audio is not None:
+        r.check(P + "the audio half follows", clip_pos(c, audio)["duration"] == 50, json.dumps(clip_pos(c, audio)))
+    l25 = shots.at(25)
+    r.check(P + "output frame 25 shows source frame 50", abs(l25 - luma_at_source(50)) < 12, f"luma {l25:.0f}, expected {luma_at_source(50):.0f}")
+    r.check(P + "timeline_list says it is remapped", clip_pos(c, clip).get("time_remap") is True, json.dumps(clip_pos(c, clip)))
+
+    # A freeze: every output frame shows source frame 75.
+    c.call("clip_time_remap", {"clip_id": clip, "keyframes": [{"frame": 0, "source_frame": 75}, {"frame": 49, "source_frame": 75}]})
+    f5, f45 = shots.at(5), shots.at(45)
+    r.check(P + "a freeze frame holds source frame 75", abs(f5 - luma_at_source(75)) < 12 and abs(f45 - luma_at_source(75)) < 12,
+            f"{f5:.0f} / {f45:.0f}, expected {luma_at_source(75):.0f}")
+    c.call("undo")
+    l25 = shots.at(25)
+    r.check(P + "a remap edit is one undo step", abs(l25 - luma_at_source(50)) < 12, f"luma {l25:.0f}")
+
+    # Backwards, full length.
+    res = c.call("clip_time_remap", {"clip_id": clip, "keyframes": [{"frame": 0, "source_frame": 124}, {"frame": 124, "source_frame": 0}]})
+    b0, b120 = shots.at(0), shots.at(120)
+    r.check(P + "remapped backwards: bright first, dark last", res["duration"] == 125 and b0 > 160 and b120 < 50, f"{b0:.0f} / {b120:.0f}")
+
+    for label, keys, needle in [
+        ("a map not starting at frame 0", [{"frame": 5, "source_frame": 0}, {"frame": 10, "source_frame": 5}], "frame 0"),
+        ("a source frame past the source", [{"frame": 0, "source_frame": 0}, {"frame": 10, "source_frame": 500}], "the source has frames"),
+        ("a single keyframe", [{"frame": 0, "source_frame": 0}], "at least two"),
+    ]:
+        expect_error(r, P + "refuses " + label, lambda keys=keys: c.call("clip_time_remap", {"clip_id": clip, "keyframes": keys}), needle)
+    color = white_clip(c, track, 400, 50)
+    expect_error(r, P + "refuses a colour clip", lambda: c.call("clip_time_remap", {"clip_id": color, "keyframes": [{"frame": 0, "source_frame": 0}, {"frame": 9, "source_frame": 9}]}), "needs video or audio")
+
+    path = str(out / "p3b.kdenlive")
+    c.call("project_save", {"path": path})
+    c.call("project_open", {"path": path, "discard_changes": True})
+    clips = [cl for t in c.call("timeline_list")["tracks"] if not t["audio"] for cl in t.get("clips", [])]
+    clip = next((cl["id"] for cl in clips if cl["position"] == 0), clip)
+    b0 = shots.at(0)
+    r.check(P + "a remap survives save and reopen", clip_pos(c, clip).get("time_remap") is True and b0 > 160, f"luma {b0:.0f}")
+
+    res = c.call("clip_time_remap", {"clip_id": clip, "enabled": False})
+    r.check(P + "enabled false turns remapping off", res["remapped"] is False and clip_pos(c, clip).get("time_remap") is not True, json.dumps(res))
+    l10 = shots.at(10)
+    r.check(P + "and the clip plays normally again", abs(l10 - luma_at_source(10)) < 12, f"luma {l10:.0f}, expected {luma_at_source(10):.0f}")
+
+
+PHASES = {"1": phase1, "2": phase2, "3": phase3, "3b": phase3b, "4": phase4, "5": phase5, "6": phase6, "7": phase7, "8": phase8, "9": phase9, "12": phase12}
 
 
 def main():

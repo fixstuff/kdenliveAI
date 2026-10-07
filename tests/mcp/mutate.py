@@ -140,6 +140,13 @@ MUTANTS = {
     ],
 }
 
+MUTANTS["3b"] = [
+    ("remap-last-key-not-offset", AI, "        const int offset = (it.key() == map.lastKey()) ? 1 : 0;", "        const int offset = 0;"),
+    ("remap-no-resize", AI, "    if (length != timeline->getClipPlaytime(clipId)) {", "    if (false) {"),
+    ("remap-not-undoable", AI, "    UPDATE_UNDO_REDO_NOLOCK(apply, revert, undo, redo);\n", ""),
+    ("remap-not-listed", AI, "                    clipEntry[QStringLiteral(\"time_remap\")] = true;\n", ""),
+]
+
 MUTANTS["12"] = [
     ("no-input-blocker", AI, "    const UserInputBlocker blockInput;\n", ""),
 ]

@@ -40,7 +40,7 @@ Status: `todo` · `doing` · `done <commit>`.
 |---|---|---|
 | 1 | Keyframes, and reading/editing an effect after it is added | done (see Log) |
 | 2 | Changing what is already placed: compositions (params, keyframes, move, resize, delete), subtitles (edit, delete), guides (list, move, rename, delete), effect reorder (enable/disable landed in phase 1) | done (see Log) |
-| 3 | Clip speed and reverse (3a, done); time remap = keyframed speed (3b, todo after phase 4) | 3a done |
+| 3 | Clip speed and reverse (3a); time remap = keyframed speed (3b) | done (see Log) |
 | 4 | Tracks: delete, mute, hide, lock, rename; report mute | done (see Log) |
 | 5 | Groups (group/ungroup) and clip markers | done (see Log) |
 | 6 | Titles: alignment, layout, multiple lines and styles | done (see Log) |
@@ -200,6 +200,8 @@ read off the pixels.
 ## Log
 
 Newest first. One line per landed step: what, commit, test result.
+
+- 2026-10-07 phase 3b: clip_time_remap (keyframed speed via the timeremap link, as the Time Remap panel; + time_remap in timeline_list). features P3b 15/15 (pixels prove double speed, freeze, backwards, undo, off, save/reopen), mutants 4/4. Not proven: that the audio half's map follows (its length does; its content is a constant tone).
 
 - 2026-10-07 phase 12: user input dropped while an MCP command runs (UserInputBlocker in execute). features P12 6/6 with xdotool, full features 232/233 (the P9 failure was the otio_import pointer bug, fixed; P8+P9 24/24), e2e 86/86, recovery 55/55, mutant caught.
 

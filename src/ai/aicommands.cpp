@@ -1476,6 +1476,7 @@ bool AiCommands::execute(const QJsonObject &command, QJsonObject &result, QStrin
         {QStringLiteral("clip_resize"), &AiCommands::cmdClipResize},
         {QStringLiteral("clip_delete"), &AiCommands::cmdClipDelete},
         {QStringLiteral("clip_speed"), &AiCommands::cmdClipSpeed},
+        {QStringLiteral("clip_time_remap"), &AiCommands::cmdClipTimeRemap},
         {QStringLiteral("effect_list"), &AiCommands::cmdEffectList},
         {QStringLiteral("effect_add"), &AiCommands::cmdEffectAdd},
         {QStringLiteral("clip_effects"), &AiCommands::cmdClipEffects},
@@ -2627,6 +2628,8 @@ static void describeTrack(const std::shared_ptr<TimelineItemModel> &timeline, in
     }
 }
 
+static std::shared_ptr<Mlt::Link> remapLink(const std::shared_ptr<TimelineItemModel> &timeline, int clipId);
+
 bool AiCommands::cmdTimelineList(const QJsonObject &, QJsonObject &result, QString &error)
 {
     std::shared_ptr<TimelineItemModel> timeline = currentTimeline(error);
@@ -2662,6 +2665,9 @@ bool AiCommands::cmdTimelineList(const QJsonObject &, QJsonObject &result, QStri
                 clipEntry[QStringLiteral("duration")] = timeline->getClipPlaytime(itemId);
                 clipEntry[QStringLiteral("name")] = timeline->getClipName(itemId);
                 clipEntry[QStringLiteral("speed")] = 100.0 * timeline->getClipSpeed(itemId);
+                if (remapLink(timeline, itemId)) {
+                    clipEntry[QStringLiteral("time_remap")] = true;
+                }
                 if (timeline->isInGroup(itemId)) {
                     QJsonArray groupedWith;
                     QList<int> members(timeline->getGroupElements(itemId).cbegin(), timeline->getGroupElements(itemId).cend());
@@ -3122,6 +3128,233 @@ bool AiCommands::cmdClipSpeed(const QJsonObject &command, QJsonObject &result, Q
     if (partner > -1) {
         result[QStringLiteral("audio_clip_id")] = partner;
     }
+    return true;
+}
+
+// ===========================================================================
+// time remap (keyframed speed)
+//
+// What the Time Remap panel does (src/dialogs/timeremap.cpp): turn remapping
+// on through TimelineModel::requestClipTimeRemap (the producer becomes an
+// MLT chain with a "timeremap" link, for the clip and its audio half), then
+// write the link's time_map. A map key is an output position — the clip
+// producer's in point plus the frame — as a clock time; its value is the
+// source time in seconds. The last key goes one frame later (the panel's
+// "HACK" so the last frame is right; RemapView::getKeyframesData). The clip
+// is resized first when the map changes its length.
+// ===========================================================================
+
+static std::shared_ptr<Mlt::Link> remapLink(const std::shared_ptr<TimelineItemModel> &timeline, int clipId)
+{
+    std::shared_ptr<Mlt::Producer> prod = timeline->getClipProducer(clipId);
+    if (!prod || !prod->is_valid()) {
+        return nullptr;
+    }
+    Mlt::Producer parent = prod->parent();
+    if (parent.type() != mlt_service_chain_type) {
+        return nullptr;
+    }
+    Mlt::Chain chain(parent);
+    for (int i = 0; i < chain.link_count(); ++i) {
+        std::shared_ptr<Mlt::Link> link(chain.link(i));
+        if (link && link->is_valid() && QString::fromUtf8(link->get("mlt_service")) == QLatin1String("timeremap")) {
+            return link;
+        }
+    }
+    return nullptr;
+}
+
+static QJsonArray readRemap(const std::shared_ptr<TimelineItemModel> &timeline, int clipId)
+{
+    QJsonArray keys;
+    std::shared_ptr<Mlt::Link> link = remapLink(timeline, clipId);
+    std::shared_ptr<Mlt::Producer> prod = timeline->getClipProducer(clipId);
+    if (!link || !prod) {
+        return keys;
+    }
+    const QString map = QString::fromUtf8(link->get("time_map"));
+    if (map.isEmpty()) {
+        return keys;
+    }
+    const int in = prod->get_in();
+    const double fps = pCore->getCurrentFps();
+    const QStringList parts = map.split(QLatin1Char(';'), Qt::SkipEmptyParts);
+    for (int i = 0; i < parts.size(); ++i) {
+        int pos = prod->time_to_frames(parts.at(i).section(QLatin1Char('='), 0, 0).toUtf8().constData());
+        if (i == parts.size() - 1) {
+            pos--; // the panel's one-frame-later last key
+        }
+        const double seconds = parts.at(i).section(QLatin1Char('='), 1).toDouble();
+        keys << QJsonObject{{QStringLiteral("frame"), pos - in}, {QStringLiteral("source_frame"), int(std::lround(seconds * fps))}};
+    }
+    return keys;
+}
+
+bool AiCommands::cmdClipTimeRemap(const QJsonObject &command, QJsonObject &result, QString &error)
+{
+    std::shared_ptr<TimelineItemModel> timeline = currentTimeline(error);
+    if (!timeline) {
+        return false;
+    }
+    const int clipId = command.value(QStringLiteral("clip_id")).toInt(-1);
+    if (clipId < 0 || !timeline->isClip(clipId)) {
+        error = QStringLiteral("unknown clip_id");
+        return false;
+    }
+    const ClipType::ProducerType type = timeline->getClipState(clipId).second;
+    if (type != ClipType::AV && type != ClipType::Video && type != ClipType::Audio && type != ClipType::Playlist && type != ClipType::Timeline) {
+        error = QStringLiteral("clip %1 is a %2 clip; time remapping needs video or audio media").arg(clipId).arg(clipTypeName(type));
+        return false;
+    }
+    if (!qFuzzyCompare(timeline->getClipSpeed(clipId), 1.0)) {
+        error = QStringLiteral("clip %1 plays at %2%; set clip_speed back to 100 before remapping").arg(clipId).arg(100 * timeline->getClipSpeed(clipId));
+        return false;
+    }
+    const int partner = timeline->getClipSplitPartner(clipId);
+    if (command.contains(QStringLiteral("enabled")) && !command.value(QStringLiteral("enabled")).toBool(true)) {
+        if (!remapLink(timeline, clipId)) {
+            error = QStringLiteral("clip %1 is not remapped").arg(clipId);
+            return false;
+        }
+        Fun undo = []() { return true; };
+        Fun redo = []() { return true; };
+        bool ok = true;
+        if (partner > -1) {
+            ok = timeline->requestClipTimeRemap(partner, false, undo, redo);
+        }
+        if (!ok || !timeline->requestClipTimeRemap(clipId, false, undo, redo)) {
+            undo();
+            error = QStringLiteral("Kdenlive refused to turn remapping off for clip %1; nothing changed").arg(clipId);
+            return false;
+        }
+        pCore->pushUndo(undo, redo, QStringLiteral("Disable time remap"));
+        result[QStringLiteral("clip_id")] = clipId;
+        result[QStringLiteral("remapped")] = false;
+        result[QStringLiteral("duration")] = timeline->getClipPlaytime(clipId);
+        return true;
+    }
+
+    // The map, checked before anything changes: output frames from 0, rising;
+    // source frames inside the source.
+    const QJsonArray input = command.value(QStringLiteral("keyframes")).toArray();
+    if (input.size() < 2) {
+        error = QStringLiteral("keyframes needs at least two {frame, source_frame} (or enabled: false)");
+        return false;
+    }
+    const int sourceLength = [&]() {
+        std::shared_ptr<ProjectClip> binClip = pCore->projectItemModel()->getClipByBinID(timeline->getClipBinId(clipId));
+        return binClip ? int(binClip->frameDuration()) : 0;
+    }();
+    QMap<int, int> map;
+    for (const QJsonValue &value : input) {
+        const QJsonObject key = value.toObject();
+        if (!key.value(QStringLiteral("frame")).isDouble() || !key.value(QStringLiteral("source_frame")).isDouble()) {
+            error = QStringLiteral("every keyframe needs frame and source_frame (whole frames)");
+            return false;
+        }
+        const int frame = key.value(QStringLiteral("frame")).toInt();
+        const int source = key.value(QStringLiteral("source_frame")).toInt();
+        if (frame < 0 || source < 0 || (sourceLength > 0 && source >= sourceLength)) {
+            error = QStringLiteral("frame %1 -> source %2: frames start at 0 and the source has frames 0 to %3").arg(frame).arg(source).arg(sourceLength - 1);
+            return false;
+        }
+        if (map.contains(frame)) {
+            error = QStringLiteral("two keyframes at frame %1").arg(frame);
+            return false;
+        }
+        map.insert(frame, source);
+    }
+    if (map.firstKey() != 0) {
+        error = QStringLiteral("the first keyframe must be at frame 0 (the clip's first frame)");
+        return false;
+    }
+    const int length = map.lastKey() + 1;
+    const bool pitch = command.value(QStringLiteral("pitch_compensate")).toBool(false);
+    const bool blend = command.value(QStringLiteral("blend_frames")).toBool(false);
+
+    Fun undo = []() { return true; };
+    Fun redo = []() { return true; };
+    const bool wasRemapped = remapLink(timeline, clipId) != nullptr;
+    if (!wasRemapped) {
+        bool ok = true;
+        if (partner > -1) {
+            ok = timeline->requestClipTimeRemap(partner, true, undo, redo);
+        }
+        if (!ok || !timeline->requestClipTimeRemap(clipId, true, undo, redo)) {
+            undo();
+            error = QStringLiteral("Kdenlive refused to remap clip %1; nothing changed").arg(clipId);
+            return false;
+        }
+    }
+    if (length != timeline->getClipPlaytime(clipId)) {
+        // Resize first so the map is not cut (as the panel does). Room after
+        // the clip is checked by the resize itself.
+        int size = length;
+        int partnerSize = length;
+        if (!timeline->requestItemResize(clipId, size, true, true, undo, redo) ||
+            (partner > -1 && !timeline->requestItemResize(partner, partnerSize, true, true, undo, redo))) {
+            undo();
+            error = QStringLiteral("clip %1 cannot become %2 frames long (what follows it is in the way); nothing changed").arg(clipId).arg(length);
+            return false;
+        }
+    }
+    std::shared_ptr<Mlt::Link> link = remapLink(timeline, clipId);
+    std::shared_ptr<Mlt::Producer> prod = timeline->getClipProducer(clipId);
+    if (!link || !prod) {
+        undo();
+        error = QStringLiteral("clip %1 has no remap link after enabling it; nothing changed").arg(clipId);
+        return false;
+    }
+    std::shared_ptr<Mlt::Link> partnerLink = partner > -1 ? remapLink(timeline, partner) : nullptr;
+    const int in = prod->get_in();
+    const double fps = pCore->getCurrentFps();
+    Mlt::Properties clock;
+    clock.set("_profile", pCore->getProjectProfile().get_profile(), 0);
+    QStringList parts;
+    for (auto it = map.constBegin(); it != map.constEnd(); ++it) {
+        const int offset = (it.key() == map.lastKey()) ? 1 : 0;
+        parts << QStringLiteral("%1=%2").arg(QString::fromUtf8(clock.frames_to_time(in + it.key() + offset, mlt_time_clock))).arg(GenTime(it.value(), fps).seconds());
+    }
+    const QString newMap = parts.join(QLatin1Char(';'));
+    const QString oldMap = QString::fromUtf8(link->get("time_map"));
+    const int oldPitch = link->get_int("pitch");
+    const QString oldMode = QString::fromUtf8(link->get("image_mode"));
+    Fun apply = [link, partnerLink, newMap, pitch, blend]() {
+        for (const auto &l : {link, partnerLink}) {
+            if (l) {
+                l->set("time_map", newMap.toUtf8().constData());
+                l->set("pitch", pitch ? 1 : 0);
+                l->set("image_mode", blend ? "blend" : "nearest");
+            }
+        }
+        return true;
+    };
+    Fun revert = [link, partnerLink, oldMap, oldPitch, oldMode]() {
+        for (const auto &l : {link, partnerLink}) {
+            if (l) {
+                l->set("time_map", oldMap.toUtf8().constData());
+                l->set("pitch", oldPitch);
+                l->set("image_mode", oldMode.toUtf8().constData());
+            }
+        }
+        return true;
+    };
+    apply();
+    UPDATE_UNDO_REDO_NOLOCK(apply, revert, undo, redo);
+    const ObjectId owner(KdenliveObjectType::TimelineClip, clipId, pCore->currentTimelineId());
+    Fun refresh = [owner]() {
+        pCore->refreshProjectItem(owner);
+        pCore->invalidateItem(owner);
+        return true;
+    };
+    refresh();
+    PUSH_LAMBDA(refresh, undo);
+    PUSH_LAMBDA(refresh, redo);
+    pCore->pushUndo(undo, redo, QStringLiteral("Edit time remap"));
+    result[QStringLiteral("clip_id")] = clipId;
+    result[QStringLiteral("remapped")] = true;
+    result[QStringLiteral("duration")] = timeline->getClipPlaytime(clipId);
+    result[QStringLiteral("keyframes")] = readRemap(timeline, clipId);
     return true;
 }
 
@@ -5571,6 +5804,26 @@ QJsonArray AiCommands::toolSpecs()
                       {{"clip_id", "integer", "id of the clip", true},
                        {"speed", "number", "percent: 100 normal, 50 half speed, -100 reversed", true},
                        {"pitch_compensate", "boolean", "keep the audio pitch (default false)"}});
+
+    {
+        QJsonObject key{{QStringLiteral("type"), QStringLiteral("object")},
+                        {QStringLiteral("properties"),
+                         QJsonObject{{QStringLiteral("frame"), QJsonObject{{QStringLiteral("type"), QStringLiteral("integer")},
+                                                                           {QStringLiteral("description"), QStringLiteral("output frame, from the clip's first frame")}}},
+                                     {QStringLiteral("source_frame"), QJsonObject{{QStringLiteral("type"), QStringLiteral("integer")},
+                                                                                  {QStringLiteral("description"), QStringLiteral("frame of the source shown there")}}}}}};
+        tools << toolSpec("clip_time_remap",
+                          "Keyframed speed, as the Time Remap panel does: each keyframe says which source frame plays at "
+                          "an output frame, and the clip plays straight between them (faster, slower, frozen or "
+                          "backwards). The first keyframe is at frame 0; the clip becomes as long as the last keyframe "
+                          "+ 1, its audio half too. One undo step. enabled: false turns remapping off. A clip with a "
+                          "clip_speed other than 100 is refused. timeline_list marks remapped clips time_remap.",
+                          {{"clip_id", "integer", "id of the clip", true},
+                           {"keyframes", "array", "[{frame, source_frame}], at least two", false, QJsonObject{{QStringLiteral("items"), key}}},
+                           {"enabled", "boolean", "false turns remapping off"},
+                           {"pitch_compensate", "boolean", "keep the audio pitch (default false)"},
+                           {"blend_frames", "boolean", "blend neighbouring frames instead of the nearest one (default false)"}});
+    }
 
     tools << toolSpec("effect_list", "Available effect ids and names.", {{"filter", "string", "case-insensitive substring filter"}});
 
