@@ -144,6 +144,14 @@ waiting for clip analysis); a request arriving meanwhile, on any
 connection, waits its turn rather than running inside the one in flight.
 Parallel tool calls are therefore safe, and simply queue.
 
+A person at the Kdenlive window does not get in between either: while a
+command runs, keyboard and mouse input that Kdenlive would dispatch in the
+middle of it is dropped (an application-wide event filter). Without that, a
+Ctrl+Z pressed while a command waited undid the command's own edit, and a
+File > Open met the command's unattended state and was answered Cancel.
+Input that arrives while no command is pumping waits in the queue and runs
+normally afterwards.
+
 ### No prompts
 
 Nothing can click a Kdenlive dialog, and since commands run one at a time a

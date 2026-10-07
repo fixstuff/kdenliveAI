@@ -965,8 +965,92 @@ def phase9(c, r, shots, out, media_dir):
                  "nowhere.mp4")
     r.check(P + "those refusals left the project alone", timeline_summary(c) == after)
 
+# ---------------------------------------------------------------------------
+# Phase 12: a person's input never runs inside an MCP command
+# ---------------------------------------------------------------------------
 
-PHASES = {"1": phase1, "2": phase2, "3": phase3, "4": phase4, "5": phase5, "6": phase6, "7": phase7, "8": phase8, "9": phase9}
+def phase12(c, r, shots, out, media_dir):
+    P = "P12."
+    import shutil
+    import threading
+    if not shutil.which("xdotool"):
+        r.ok(P + "skipped: xdotool is not installed (it types into the virtual display)")
+        return
+    c.call("project_new", {"width": 640, "height": 360, "fps": 25, "discard_changes": True})
+    path = str(out / "p12.kdenlive")
+    c.call("project_save", {"path": path})
+    wins = subprocess.run(["xdotool", "search", "--onlyvisible", "--class", "kdenlive"], capture_output=True, text=True).stdout.split()
+    if not wins:
+        r.bad(P + "found the Kdenlive window", "xdotool found none")
+        return
+    def key(k, main_window=True):
+        # Focus the main window first (closing a dialog can leave the virtual
+        # display with no focused window: there is no WM), except for a key
+        # meant for a dialog that is up.
+        if main_window:
+            subprocess.run(["xdotool", "windowfocus", "--sync", wins[-1]], check=False)
+        subprocess.run(["xdotool", "key", k], check=False)
+
+    # Control: with no command running, Ctrl+O opens the Open dialog, and
+    # the next tool call is refused because of it.
+    key("ctrl+o")
+    time.sleep(1.5)
+    expect_error(r, P + "control: Ctrl+O opens the Open dialog when no command runs", lambda: c.call("project_info"), "Open")
+    key("Escape", main_window=False)
+    time.sleep(1.0)
+    try:
+        c.call("project_info")
+        r.ok(P + "control: Escape closed it")
+    except ToolError as e:
+        r.bad(P + "control: Escape closed it", e.text)
+        return
+
+    # Control 2: Ctrl+Z (undo) acts on the model, and nothing in Kdenlive
+    # holds it back while no background task runs.
+    def guides():
+        return [g["position"] for g in c.call("guide_list")["guides"]]
+
+    c.call("guide_add", {"position": 10, "comment": "control"})
+    key("ctrl+z")
+    time.sleep(1.0)
+    r.check(P + "control: Ctrl+Z undoes an edit when no command runs", guides() == [], json.dumps(guides()))
+
+    # During a command that pumps the event loop (bin_clip_set waits for the
+    # clip to be idle, a quarter second at least, with no task running),
+    # Ctrl+Z is pressed once. Without the input blocker the undo runs in the
+    # middle of the command and takes the guide away.
+    c.call("bin_add_color", {"color": "#ffffff", "duration": 25})
+    color = next(cl["id"] for cl in c.call("bin_list")["clips"] if cl["type"] == "color")
+    c.call("guide_add", {"position": 20, "comment": "keep"})
+    sent = []
+
+    def typist():
+        time.sleep(0.08)
+        key("ctrl+z")
+        sent.append(time.time())
+
+    th = threading.Thread(target=typist)
+    th.start()
+    started = time.time()
+    try:
+        res = c.call("bin_clip_set", {"bin_id": color, "description": "pumping"})
+    except Exception as e:  # noqa: BLE001
+        res = {"error": f"{type(e).__name__}: {e}"}
+    done = time.time()
+    th.join()
+    r.check(P + "the key was pressed while the command ran", bool(sent) and sent[0] < done,
+            f"pressed {sent[0] - started if sent else -1:.2f} s in, call took {done - started:.2f} s")
+    r.check(P + "the command ran", "error" not in res, json.dumps(res)[:200])
+    time.sleep(1.0)
+    # A leaked Ctrl+Z would undo the newest edit: by 0.1 s into the call that
+    # is the command's own description change (it is pushed first, then the
+    # command waits), else the guide.
+    desc = c.call("bin_clip_info", {"bin_id": color})["description"]
+    r.check(P + "the key press did not act during the command (edit and guide both intact)", desc == "pumping" and guides() == [20],
+            f"description {desc!r}, guides {guides()}")
+
+
+PHASES = {"1": phase1, "2": phase2, "3": phase3, "4": phase4, "5": phase5, "6": phase6, "7": phase7, "8": phase8, "9": phase9, "12": phase12}
 
 
 def main():

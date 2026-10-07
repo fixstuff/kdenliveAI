@@ -49,7 +49,7 @@ Status: `todo` · `doing` · `done <commit>`.
 | 9 | `otio_import` (OpenTimelineIO interchange, the external render path) | done (see Log) |
 | 10 | Audio mixer (track volume/pan), multicam, speech-to-text, object tracking and masks: each assessed, built if feasible headless | todo |
 | 11 | Kdenlive's own startup prompts (crash splash, autosave recovery) answerable unattended | done (see Log) |
-| 12 | F5: unattended state scoped so a person's own File > Open is never auto-cancelled | todo |
+| 12 | F5: unattended state scoped so a person's own File > Open is never auto-cancelled | done (see Log) |
 
 ## Phase 1 — keyframes and effect editing
 
@@ -179,9 +179,29 @@ read off the pixels.
 - Media missing from an .otio would be imported silently as missing clips
   (the mutant without the check proved it does not hang); refused instead.
 
+## Phase 12 notes
+
+- F5 was wider than the unattended state. Any command that pumps the
+  event loop (project_open's load, bin_add, reload waits) let a person's
+  input run mid-command. Proven with xdotool on the virtual display: a
+  Ctrl+Z pressed during bin_clip_set undid that command's own edit. Fix: an
+  application-wide input filter for the length of every command.
+- Kdenlive holds shortcuts back while a project loads or a task runs, so
+  Ctrl+O during project_open / bin_proxy showed nothing. The test uses
+  Ctrl+Z during bin_clip_set, which does show it.
+- Found by the full run: otio_import judged "new project started?" by the
+  document pointer, and the new KdenliveDoc can reuse the old address. Now
+  compared by the active timeline uuid. Still open: if Kdenlive really
+  refused to close the old project, OtioImport would go on importing into
+  it (and delete its tracks) after the tool has already returned an error.
+  The preconditions (no running mask task, not modified) make that unlikely
+  but do not make it impossible.
+
 ## Log
 
 Newest first. One line per landed step: what, commit, test result.
+
+- 2026-10-07 phase 12: user input dropped while an MCP command runs (UserInputBlocker in execute). features P12 6/6 with xdotool, full features 232/233 (the P9 failure was the otio_import pointer bug, fixed; P8+P9 24/24), e2e 86/86, recovery 55/55, mutant caught.
 
 - 2026-10-07 phase 11: `--unattended` launch flag (no crash question, no autosave-recovery question, no welcome screen; autosaves left for the project tools). recovery.py scenario U: 55/55, mutants 3/3 (mutate.py now runs recovery.py for phase 11).
 

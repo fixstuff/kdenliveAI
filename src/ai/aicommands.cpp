@@ -1297,8 +1297,70 @@ bool AiCommands::resolveFrames(const QJsonObject &command, const QString &frameF
 // Dispatch
 // ===========================================================================
 
+// While a command runs, a person's keyboard and mouse input is dropped.
+// Several commands pump the event loop while they wait (project_open's load,
+// bin_add's analysis, reloads), and input dispatched then would run in the
+// middle of the command: a File > Open would even meet the unattended state
+// and be answered Cancel (F5, 2026-10-06). Input that arrives while a command
+// does not pump just waits in the queue and runs normally afterwards. Nested
+// commands (batch) share one filter.
+class UserInputBlocker : public QObject
+{
+public:
+    UserInputBlocker()
+    {
+        if (s_depth++ == 0 && qApp) {
+            s_filter = new UserInputBlocker(true);
+            qApp->installEventFilter(s_filter);
+        }
+    }
+    ~UserInputBlocker() override
+    {
+        if (!m_isFilter && --s_depth == 0 && s_filter) {
+            qApp->removeEventFilter(s_filter);
+            delete s_filter;
+            s_filter = nullptr;
+        }
+    }
+
+protected:
+    bool eventFilter(QObject *watched, QEvent *event) override
+    {
+        switch (event->type()) {
+        case QEvent::KeyPress:
+        case QEvent::KeyRelease:
+        case QEvent::ShortcutOverride:
+        case QEvent::Shortcut:
+        case QEvent::MouseButtonPress:
+        case QEvent::MouseButtonRelease:
+        case QEvent::MouseButtonDblClick:
+        case QEvent::Wheel:
+        case QEvent::TouchBegin:
+        case QEvent::TouchUpdate:
+        case QEvent::TouchEnd:
+        case QEvent::ContextMenu:
+        case QEvent::Drop:
+            return true;
+        default:
+            return QObject::eventFilter(watched, event);
+        }
+    }
+
+private:
+    explicit UserInputBlocker(bool)
+        : m_isFilter(true)
+    {
+    }
+    bool m_isFilter = false;
+    static int s_depth;
+    static UserInputBlocker *s_filter;
+};
+int UserInputBlocker::s_depth = 0;
+UserInputBlocker *UserInputBlocker::s_filter = nullptr;
+
 bool AiCommands::execute(const QJsonObject &command, QJsonObject &result, QString &error)
 {
+    const UserInputBlocker blockInput;
     const QString action = command.value(QStringLiteral("action")).toString();
     if (action.isEmpty()) {
         error = QStringLiteral("no action given");
@@ -3918,12 +3980,15 @@ bool AiCommands::cmdOtioImport(const QJsonObject &command, QJsonObject &result, 
     if (!importer) {
         importer = new OtioImport(pCore->window());
     }
-    KdenliveDoc *before = pCore->currentDoc();
+    // Compared by the active timeline's uuid, not the document pointer: the
+    // new KdenliveDoc can be allocated where the old one was freed (seen
+    // 2026-10-07, a false "did not start a new project").
+    const QUuid before = pCore->currentDoc() ? pCore->currentDoc()->activeUuid : QUuid();
     {
         UnattendedScope scope(pm, unattended);
         importer->importFile(path, true);
     }
-    if (pCore->currentDoc() == before) {
+    if (!pCore->currentDoc() || pCore->currentDoc()->activeUuid == before) {
         error = QStringLiteral("Kdenlive did not start a new project for the import (a background task may still be running); retry");
         return false;
     }

@@ -140,6 +140,10 @@ MUTANTS = {
     ],
 }
 
+MUTANTS["12"] = [
+    ("no-input-blocker", AI, "    const UserInputBlocker blockInput;\n", ""),
+]
+
 # Phases tested by tests/mcp/recovery.py (several instances, crashes) rather
 # than the features suite.
 RECOVERY_PHASES = {"11"}
