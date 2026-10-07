@@ -11,6 +11,7 @@ SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
 
 #include <memory>
 
+class AssetParameterModel;
 class EffectItemModel;
 class KdenliveDoc;
 class ProjectItemModel;
@@ -61,6 +62,10 @@ private:
 
     // The effect a command names by clip_id + row (the row in clip_effects).
     static std::shared_ptr<EffectItemModel> effectAt(const QJsonObject &command, int &clipId, QString &error);
+    // The composition a command names by composition_id, as its parameter model.
+    static std::shared_ptr<AssetParameterModel> compositionAt(const QJsonObject &command, int &compoId, QString &error);
+    // Replace one parameter's keyframes from command's param + keyframes; shared by effects and compositions.
+    static bool applyKeyframes(const std::shared_ptr<AssetParameterModel> &model, const QJsonObject &command, QJsonObject &result, QString &error);
 
     // Per-tool handlers. Each returns true/fills result on success, or
     // returns false/fills error on failure, exactly like execute() itself —
@@ -93,16 +98,28 @@ private:
     static bool cmdEffectSet(const QJsonObject &command, QJsonObject &result, QString &error);
     static bool cmdEffectKeyframes(const QJsonObject &command, QJsonObject &result, QString &error);
     static bool cmdEffectEnable(const QJsonObject &command, QJsonObject &result, QString &error);
+    static bool cmdEffectMove(const QJsonObject &command, QJsonObject &result, QString &error);
     static bool cmdAudioFade(const QJsonObject &command, QJsonObject &result, QString &error);
     static bool cmdClipVolume(const QJsonObject &command, QJsonObject &result, QString &error);
 
     static bool cmdCompositionAdd(const QJsonObject &command, QJsonObject &result, QString &error);
     static bool cmdCompositionList(const QJsonObject &command, QJsonObject &result, QString &error);
+    static bool cmdCompositionParams(const QJsonObject &command, QJsonObject &result, QString &error);
+    static bool cmdCompositionSet(const QJsonObject &command, QJsonObject &result, QString &error);
+    static bool cmdCompositionKeyframes(const QJsonObject &command, QJsonObject &result, QString &error);
+    static bool cmdCompositionMove(const QJsonObject &command, QJsonObject &result, QString &error);
+    static bool cmdCompositionResize(const QJsonObject &command, QJsonObject &result, QString &error);
+    static bool cmdCompositionDelete(const QJsonObject &command, QJsonObject &result, QString &error);
 
     static bool cmdGuideAdd(const QJsonObject &command, QJsonObject &result, QString &error);
+    static bool cmdGuideList(const QJsonObject &command, QJsonObject &result, QString &error);
+    static bool cmdGuideEdit(const QJsonObject &command, QJsonObject &result, QString &error);
+    static bool cmdGuideDelete(const QJsonObject &command, QJsonObject &result, QString &error);
 
     static bool cmdSubtitleAdd(const QJsonObject &command, QJsonObject &result, QString &error);
     static bool cmdSubtitleList(const QJsonObject &command, QJsonObject &result, QString &error);
+    static bool cmdSubtitleEdit(const QJsonObject &command, QJsonObject &result, QString &error);
+    static bool cmdSubtitleDelete(const QJsonObject &command, QJsonObject &result, QString &error);
 
     static bool cmdMonitorSeek(const QJsonObject &command, QJsonObject &result, QString &error);
     static bool cmdFrameScreenshot(const QJsonObject &command, QJsonObject &result, QString &error);

@@ -244,7 +244,141 @@ def phase1(c, r, shots, out, media_dir):
                 json.dumps(kf))
 
 
-PHASES = {"1": phase1}
+# ---------------------------------------------------------------------------
+# Phase 2: changing what is already placed
+# ---------------------------------------------------------------------------
+
+def color_clip(c, track, position, duration, color):
+    bin_id = c.call("bin_add_color", {"color": color, "duration": duration})["bin_id"]
+    return c.call("clip_insert", {"bin_id": bin_id, "track_id": track, "position": position})["clip_id"]
+
+
+def compositions(c):
+    return {cp["id"]: cp for cp in c.call("timeline_list")["compositions"]}
+
+
+def phase2(c, r, shots, out, media_dir):
+    P = "P2."
+    c.call("project_new", {"width": 640, "height": 360, "fps": 25, "discard_changes": True})
+    lower = c.call("track_add", {"kind": "video", "name": "Lower"})["track_id"]
+    upper = c.call("track_add", {"kind": "video", "name": "Upper"})["track_id"]
+    audio = next(t["id"] for t in c.call("timeline_list")["tracks"] if t.get("audio"))
+    white = color_clip(c, lower, 0, 100, "#ffffff")
+    color_clip(c, upper, 0, 100, "#000000")
+
+    # -- composition parameters and keyframes ---------------------------------
+    comp = c.call("composition_add", {"type": "qtblend", "b_track": upper, "a_track": lower, "position": 0, "duration": 100})["composition_id"]
+    info = c.call("composition_params", {"composition_id": comp})
+    names = {p["name"]: p for p in info["params"]}
+    r.check(P + "composition_params: Transform composition, its rect keyframable",
+            info["composition"] == "qtblend" and names.get("rect", {}).get("keyframable") and info["duration"] == 100, json.dumps(info)[:300])
+    r.check(P + "black upper track covers the white one", shots.at(10) < 40)
+    res = c.call("composition_keyframes", {"composition_id": comp, "param": "rect",
+                                           "keyframes": [{"frame": 0, "value": "0 0 640 360 1"},
+                                                         {"frame": 50, "value": "320 180 320 180 1"}]})
+    r.check(P + "composition keyframes read back", [k["frame"] for k in res["keyframes"]] == [0, 50], json.dumps(res["keyframes"]))
+    tl, br = shots.at(75, "iw/4:ih/4:0:0"), shots.at(75, "iw/4:ih/4:iw*5/8:ih*5/8")
+    r.check(P + "rendered: upper shrank to the bottom-right quarter", tl > 200 and br < 40, f"top-left {tl:.0f}, bottom-right {br:.0f}")
+    c.call("undo")
+    r.check(P + "composition_keyframes is one undo step", shots.at(75, "iw/4:ih/4:0:0") < 40)
+    c.call("redo")
+    expect_error(r, P + "composition_set checks list values",
+                 lambda: c.call("composition_set", {"composition_id": comp, "params": {"compositing": "99"}}), "one of")
+    c.call("composition_set", {"composition_id": comp, "params": {"compositing": "13"}})
+    now = next(p for p in c.call("composition_params", {"composition_id": comp})["params"] if p["name"] == "compositing")
+    r.check(P + "composition_set changes a value", now["value"] in ("13", 13), json.dumps(now)[:200])
+    expect_error(r, P + "a clip id is not a composition_id",
+                 lambda: c.call("composition_params", {"composition_id": white}), "unknown composition_id")
+
+    # -- move, resize, delete --------------------------------------------------
+    res = c.call("composition_move", {"composition_id": comp, "position": 10})
+    r.check(P + "composition_move", res["position"] == 10 and compositions(c)[comp]["position"] == 10, json.dumps(res))
+    c.call("undo")
+    r.check(P + "composition_move is one undo step", compositions(c)[comp]["position"] == 0)
+    expect_error(r, P + "composition_move refuses an audio track",
+                 lambda: c.call("composition_move", {"composition_id": comp, "position": 0, "track_id": audio}), "video track")
+    res = c.call("composition_resize", {"composition_id": comp, "size": 50})
+    r.check(P + "composition_resize", res["duration"] == 50 and compositions(c)[comp]["duration"] == 50, json.dumps(res))
+    c.call("undo")
+    r.check(P + "composition_resize is one undo step", compositions(c)[comp]["duration"] == 100)
+    expect_error(r, P + "composition_delete refuses a clip",
+                 lambda: c.call("composition_delete", {"composition_ids": [white]}), "not a composition")
+    r.check(P + "that refusal deleted nothing", comp in compositions(c) and clip_pos(c, white))
+    c.call("composition_delete", {"composition_ids": [comp]})
+    r.check(P + "composition_delete", comp not in compositions(c))
+    c.call("undo")
+    r.check(P + "composition_delete undoes", len(compositions(c)) == 1)
+
+    # -- effect_move -----------------------------------------------------------
+    c.call("effect_add", {"clip_id": white, "effect_id": "brightness"})
+    c.call("effect_add", {"clip_id": white, "effect_id": "qtblend"})
+    res = c.call("effect_move", {"clip_id": white, "row": 0, "to_row": 1})
+    order = [e["effect_id"] for e in c.call("clip_effects", {"clip_id": white})["effects"]]
+    r.check(P + "effect_move reorders the stack", res["order"] == ["qtblend", "brightness"] and order == res["order"], json.dumps(order))
+    c.call("undo")
+    order = [e["effect_id"] for e in c.call("clip_effects", {"clip_id": white})["effects"]]
+    r.check(P + "effect_move is one undo step", order == ["brightness", "qtblend"], json.dumps(order))
+    expect_error(r, P + "effect_move refuses a row past the end",
+                 lambda: c.call("effect_move", {"clip_id": white, "row": 0, "to_row": 2}), "to_row")
+
+    # -- guides ----------------------------------------------------------------
+    c.call("guide_add", {"position": 10, "comment": "a"})
+    c.call("guide_add", {"position": 20, "comment": "b"})
+    listed = c.call("guide_list")
+    r.check(P + "guide_list", [(g["position"], g["comment"]) for g in listed["guides"]] == [(10, "a"), (20, "b")]
+            and listed["categories"], json.dumps(listed)[:300])
+    cat = listed["categories"][-1]["id"]
+    res = c.call("guide_edit", {"position": 10, "new_position": 30, "comment": "c", "category": cat})
+    r.check(P + "guide_edit moves, renames, recategorises", (res["position"], res["comment"], res["category"]) == (30, "c", cat), json.dumps(res))
+    r.check(P + "guide_list after the edit", [g["position"] for g in c.call("guide_list")["guides"]] == [20, 30])
+    c.call("undo")
+    r.check(P + "guide_edit is one undo step", [(g["position"], g["comment"]) for g in c.call("guide_list")["guides"]] == [(10, "a"), (20, "b")])
+    expect_error(r, P + "guide_edit refuses an occupied position",
+                 lambda: c.call("guide_edit", {"position": 10, "new_position": 20}), "already exists")
+    expect_error(r, P + "guide_edit refuses a missing guide", lambda: c.call("guide_edit", {"position": 11, "comment": "x"}), "no guide")
+    expect_error(r, P + "guide_edit refuses an empty comment", lambda: c.call("guide_edit", {"position": 10, "comment": ""}), "empty")
+    expect_error(r, P + "guide_edit refuses an unknown category",
+                 lambda: c.call("guide_edit", {"position": 10, "category": 999}), "category must be one of")
+    expect_error(r, P + "guide_delete is all or nothing",
+                 lambda: c.call("guide_delete", {"positions": [10, 99]}), "nothing was deleted")
+    r.check(P + "that refusal deleted nothing", len(c.call("guide_list")["guides"]) == 2)
+    c.call("guide_delete", {"positions": [10, 20]})
+    r.check(P + "guide_delete", c.call("guide_list")["guides"] == [])
+    c.call("undo")
+    r.check(P + "guide_delete is one undo step", len(c.call("guide_list")["guides"]) == 2)
+
+    # -- subtitles -------------------------------------------------------------
+    def subs():
+        return [(s["layer"], s["start"], s["end"], s["text"]) for s in c.call("subtitle_list")["subtitles"]]
+
+    c.call("subtitle_add", {"start": 0, "end": 25, "text": "one"})
+    c.call("subtitle_add", {"start": 50, "end": 75, "text": "two"})
+    c.call("subtitle_edit", {"start": 0, "text": "uno"})
+    r.check(P + "subtitle_edit changes the text", subs()[0] == (0, 0, 25, "uno"), json.dumps(subs()))
+    c.call("undo")
+    r.check(P + "subtitle_edit text undoes", subs()[0] == (0, 0, 25, "one"))
+    res = c.call("subtitle_edit", {"start": 0, "new_start": 100})
+    r.check(P + "subtitle_edit moves, keeping the length", (0, 100, 125, "one") in subs(), json.dumps(subs()))
+    expect_error(r, P + "subtitle_edit refuses an overlap",
+                 lambda: c.call("subtitle_edit", {"start": 100, "new_start": 60}), "already covers")
+    expect_error(r, P + "subtitle_edit refuses an end before the start",
+                 lambda: c.call("subtitle_edit", {"start": 100, "new_end": 90}), "before it starts")
+    expect_error(r, P + "subtitle_edit refuses a missing subtitle",
+                 lambda: c.call("subtitle_edit", {"start": 101, "text": "x"}), "no subtitle starts")
+    r.check(P + "refusals changed nothing", (0, 100, 125, "one") in subs() and (0, 50, 75, "two") in subs(), json.dumps(subs()))
+    c.call("subtitle_edit", {"start": 100, "text": "three", "new_start": 200, "new_end": 260})
+    r.check(P + "subtitle_edit: text, start and end together", (0, 200, 260, "three") in subs(), json.dumps(subs()))
+    c.call("undo")
+    r.check(P + "that edit is one undo step", (0, 100, 125, "one") in subs(), json.dumps(subs()))
+    expect_error(r, P + "subtitle_delete is all or nothing",
+                 lambda: c.call("subtitle_delete", {"subtitles": [{"start": 50}, {"start": 51}]}), "nothing was deleted")
+    c.call("subtitle_delete", {"subtitles": [{"start": 50}]})
+    r.check(P + "subtitle_delete", (0, 50, 75, "two") not in subs() and len(subs()) == 1, json.dumps(subs()))
+    c.call("undo")
+    r.check(P + "subtitle_delete undoes, text intact", (0, 50, 75, "two") in subs(), json.dumps(subs()))
+
+
+PHASES = {"1": phase1, "2": phase2}
 
 
 def main():

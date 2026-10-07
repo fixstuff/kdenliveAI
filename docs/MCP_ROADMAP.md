@@ -37,8 +37,8 @@ Status: `todo` · `doing` · `done <commit>`.
 | # | Phase | Status |
 |---|---|---|
 | 1 | Keyframes, and reading/editing an effect after it is added | done (see Log) |
-| 2 | Changing what is already placed: compositions (params, keyframes, move, resize, delete), subtitles (edit, delete), guides (list, move, rename, delete), effect enable/disable and reorder | todo |
-| 3 | Clip speed and reverse | todo |
+| 2 | Changing what is already placed: compositions (params, keyframes, move, resize, delete), subtitles (edit, delete), guides (list, move, rename, delete), effect reorder (enable/disable landed in phase 1) | done (see Log) |
+| 3 | Clip speed and reverse; then time remap (keyframed speed, `requestClipTimeRemap`) | doing |
 | 4 | Tracks: delete, mute, hide, lock, rename; report mute | todo |
 | 5 | Groups (group/ungroup) and clip markers | todo |
 | 6 | Titles: alignment, layout, multiple lines and styles | todo |
@@ -91,7 +91,19 @@ Found on the way:
 - Trimming a colour clip from the left leaves its in point at 0. So the
   in-point keyframe test uses real media (clip1.mp4).
 
-## Phase 2 notes (read before starting it)
+## Phase 2 — changing what is already placed
+
+Progress:
+- [x] composition_params / _set / _keyframes / _move / _resize / _delete
+- [x] effect_move
+- [x] guide_list / guide_edit / guide_delete
+- [x] subtitle_edit / subtitle_delete (named by layer + start)
+- [x] features.py section 2: 92/92 with phase 1; e2e 86/86
+- [x] mutation proof: 8/8 caught
+- [x] docs/MCP.md rows
+- [x] commit
+
+### Phase 2 notes (written before it started)
 
 - Compositions: `TimelineModel::getCompositionParameterModel(id)` is public,
   and its model is the same AssetParameterModel, so `describeParam`,
@@ -110,5 +122,7 @@ Found on the way:
 ## Log
 
 Newest first. One line per landed step: what, commit, test result.
+
+- 2026-10-07 phase 2: composition_params/_set/_keyframes/_move/_resize/_delete, effect_move, guide_list/_edit/_delete, subtitle_edit/_delete. features 92/92 (P1+P2), e2e 86/86, mutants 8/8 caught.
 
 - 2026-10-07 phase 1: effect_params / effect_set / effect_keyframes / effect_enable. features 48/48, e2e 86/86, mutants 7/7 caught.

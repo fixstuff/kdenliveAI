@@ -1041,13 +1041,25 @@ bool AiCommands::execute(const QJsonObject &command, QJsonObject &result, QStrin
         {QStringLiteral("effect_set"), &AiCommands::cmdEffectSet},
         {QStringLiteral("effect_keyframes"), &AiCommands::cmdEffectKeyframes},
         {QStringLiteral("effect_enable"), &AiCommands::cmdEffectEnable},
+        {QStringLiteral("effect_move"), &AiCommands::cmdEffectMove},
         {QStringLiteral("audio_fade"), &AiCommands::cmdAudioFade},
         {QStringLiteral("clip_volume"), &AiCommands::cmdClipVolume},
         {QStringLiteral("composition_add"), &AiCommands::cmdCompositionAdd},
         {QStringLiteral("composition_list"), &AiCommands::cmdCompositionList},
+        {QStringLiteral("composition_params"), &AiCommands::cmdCompositionParams},
+        {QStringLiteral("composition_set"), &AiCommands::cmdCompositionSet},
+        {QStringLiteral("composition_keyframes"), &AiCommands::cmdCompositionKeyframes},
+        {QStringLiteral("composition_move"), &AiCommands::cmdCompositionMove},
+        {QStringLiteral("composition_resize"), &AiCommands::cmdCompositionResize},
+        {QStringLiteral("composition_delete"), &AiCommands::cmdCompositionDelete},
         {QStringLiteral("guide_add"), &AiCommands::cmdGuideAdd},
+        {QStringLiteral("guide_list"), &AiCommands::cmdGuideList},
+        {QStringLiteral("guide_edit"), &AiCommands::cmdGuideEdit},
+        {QStringLiteral("guide_delete"), &AiCommands::cmdGuideDelete},
         {QStringLiteral("subtitle_add"), &AiCommands::cmdSubtitleAdd},
         {QStringLiteral("subtitle_list"), &AiCommands::cmdSubtitleList},
+        {QStringLiteral("subtitle_edit"), &AiCommands::cmdSubtitleEdit},
+        {QStringLiteral("subtitle_delete"), &AiCommands::cmdSubtitleDelete},
         {QStringLiteral("monitor_seek"), &AiCommands::cmdMonitorSeek},
         {QStringLiteral("frame_screenshot"), &AiCommands::cmdFrameScreenshot},
         {QStringLiteral("render_presets"), &AiCommands::cmdRenderPresets},
@@ -2066,20 +2078,30 @@ bool AiCommands::cmdEffectKeyframes(const QJsonObject &command, QJsonObject &res
     if (!effect) {
         return false;
     }
-    const QString name = command.value(QStringLiteral("param")).toString();
-    const QModelIndex idx = paramIndex(effect, name);
-    if (!idx.isValid()) {
-        error = QStringLiteral("no parameter \"%1\"; effect_params lists them").arg(name);
+    if (!applyKeyframes(effect, command, result, error)) {
         return false;
     }
-    const ParamType type = paramType(effect, idx);
+    result[QStringLiteral("clip_id")] = clipId;
+    result[QStringLiteral("row")] = command.value(QStringLiteral("row")).toInt();
+    return true;
+}
+
+bool AiCommands::applyKeyframes(const std::shared_ptr<AssetParameterModel> &model, const QJsonObject &command, QJsonObject &result, QString &error)
+{
+    const QString name = command.value(QStringLiteral("param")).toString();
+    const QModelIndex idx = paramIndex(model, name);
+    if (!idx.isValid()) {
+        error = QStringLiteral("no parameter \"%1\"; the _params tool lists them").arg(name);
+        return false;
+    }
+    const ParamType type = paramType(model, idx);
     if (!paramKeyframable(type)) {
         error = QStringLiteral("parameter \"%1\" (%2) cannot be keyframed over MCP").arg(name, paramTypeName(type));
         return false;
     }
     const QJsonArray input = command.value(QStringLiteral("keyframes")).toArray();
     if (input.isEmpty()) {
-        error = QStringLiteral("keyframes is required: at least one {frame, value}; to drop the animation, effect_set a single value");
+        error = QStringLiteral("keyframes is required: at least one {frame, value}; to drop the animation, set a single value");
         return false;
     }
     QList<KeyIn> keys;
@@ -2115,14 +2137,12 @@ bool AiCommands::cmdEffectKeyframes(const QJsonObject &command, QJsonObject &res
         keys.append({frame, key.value(QStringLiteral("value")), kfType});
     }
     QString anim;
-    if (!buildAnimation(effect, idx, keys, anim, error)) {
+    if (!buildAnimation(model, idx, keys, anim, error)) {
         return false;
     }
-    pCore->pushUndo(new AssetUpdateCommand(effect, {{name, anim}}));
-    result[QStringLiteral("clip_id")] = clipId;
-    result[QStringLiteral("row")] = command.value(QStringLiteral("row")).toInt();
+    pCore->pushUndo(new AssetUpdateCommand(model, {{name, anim}}));
     result[QStringLiteral("param")] = name;
-    result[QStringLiteral("keyframes")] = readKeyframes(effect, idx);
+    result[QStringLiteral("keyframes")] = readKeyframes(model, idx);
     return true;
 }
 
@@ -2149,6 +2169,50 @@ bool AiCommands::cmdEffectEnable(const QJsonObject &command, QJsonObject &result
     result[QStringLiteral("row")] = command.value(QStringLiteral("row")).toInt();
     result[QStringLiteral("enabled")] = effect->isAssetEnabled();
     result[QStringLiteral("changed")] = changed;
+    return true;
+}
+
+// ---- effect_move (goes after cmdEffectEnable) ----
+
+bool AiCommands::cmdEffectMove(const QJsonObject &command, QJsonObject &result, QString &error)
+{
+    int clipId = -1;
+    std::shared_ptr<EffectItemModel> effect = effectAt(command, clipId, error);
+    if (!effect) {
+        return false;
+    }
+    std::shared_ptr<TimelineItemModel> timeline = currentTimeline(error);
+    std::shared_ptr<EffectStackModel> stack = timeline->getClipEffectStackModel(clipId);
+    const int row = command.value(QStringLiteral("row")).toInt();
+    if (!command.value(QStringLiteral("to_row")).isDouble()) {
+        error = QStringLiteral("to_row is required");
+        return false;
+    }
+    const int toRow = command.value(QStringLiteral("to_row")).toInt(-1);
+    if (toRow < 0 || toRow >= stack->rowCount()) {
+        error = QStringLiteral("to_row must be from 0 to %1").arg(stack->rowCount() - 1);
+        return false;
+    }
+    if (toRow != row) {
+        // moveEffectWithUndo takes the insertion row before the effect is
+        // taken out (Qt's move convention); to_row is where it ends up.
+        const int dest = toRow > row ? toRow + 1 : toRow;
+        Fun undo = []() { return true; };
+        Fun redo = []() { return true; };
+        if (!stack->moveEffectWithUndo(dest, effect, undo, redo)) {
+            error = QStringLiteral("Kdenlive refused to move the effect");
+            return false;
+        }
+        pCore->pushUndo(undo, redo, QStringLiteral("Move effect"));
+    }
+    QJsonArray order;
+    for (int r = 0; r < stack->rowCount(); ++r) {
+        if (auto item = std::dynamic_pointer_cast<EffectItemModel>(stack->getEffectStackRow(r))) {
+            order << item->getAssetId();
+        }
+    }
+    result[QStringLiteral("clip_id")] = clipId;
+    result[QStringLiteral("order")] = order;
     return true;
 }
 
@@ -2459,6 +2523,159 @@ bool AiCommands::cmdCompositionList(const QJsonObject &, QJsonObject &result, QS
     return true;
 }
 
+// ---- compositions (go after cmdCompositionList) ----
+
+std::shared_ptr<AssetParameterModel> AiCommands::compositionAt(const QJsonObject &command, int &compoId, QString &error)
+{
+    std::shared_ptr<TimelineItemModel> timeline = currentTimeline(error);
+    if (!timeline) {
+        return nullptr;
+    }
+    compoId = command.value(QStringLiteral("composition_id")).toInt(-1);
+    if (compoId < 0 || !timeline->isComposition(compoId)) {
+        error = QStringLiteral("unknown composition_id (timeline_list lists them)");
+        return nullptr;
+    }
+    std::shared_ptr<AssetParameterModel> model = timeline->getCompositionParameterModel(compoId);
+    if (!model) {
+        error = QStringLiteral("composition %1 has no parameters").arg(compoId);
+    }
+    return model;
+}
+
+static void describeComposition(const std::shared_ptr<TimelineItemModel> &timeline, int compoId, QJsonObject &result)
+{
+    result[QStringLiteral("composition_id")] = compoId;
+    result[QStringLiteral("track_id")] = timeline->getCompositionTrackId(compoId);
+    result[QStringLiteral("position")] = timeline->getCompositionPosition(compoId);
+    result[QStringLiteral("duration")] = timeline->getCompositionPlaytime(compoId);
+}
+
+bool AiCommands::cmdCompositionParams(const QJsonObject &command, QJsonObject &result, QString &error)
+{
+    int compoId = -1;
+    std::shared_ptr<AssetParameterModel> model = compositionAt(command, compoId, error);
+    if (!model) {
+        return false;
+    }
+    QJsonArray params;
+    for (int row = 0; row < model->rowCount(); ++row) {
+        params << describeParam(model, model->index(row, 0));
+    }
+    describeComposition(currentTimeline(error), compoId, result);
+    result[QStringLiteral("composition")] = model->getAssetId();
+    result[QStringLiteral("name")] = TransitionsRepository::get()->getName(model->getAssetId());
+    result[QStringLiteral("params")] = params;
+    return true;
+}
+
+bool AiCommands::cmdCompositionSet(const QJsonObject &command, QJsonObject &result, QString &error)
+{
+    int compoId = -1;
+    std::shared_ptr<AssetParameterModel> model = compositionAt(command, compoId, error);
+    if (!model) {
+        return false;
+    }
+    QJsonArray changed;
+    if (!setParamsUndoable(model, command.value(QStringLiteral("params")).toObject(), changed, error)) {
+        return false;
+    }
+    result[QStringLiteral("composition_id")] = compoId;
+    result[QStringLiteral("changed")] = changed;
+    return true;
+}
+
+bool AiCommands::cmdCompositionKeyframes(const QJsonObject &command, QJsonObject &result, QString &error)
+{
+    int compoId = -1;
+    std::shared_ptr<AssetParameterModel> model = compositionAt(command, compoId, error);
+    if (!model) {
+        return false;
+    }
+    if (!applyKeyframes(model, command, result, error)) {
+        return false;
+    }
+    result[QStringLiteral("composition_id")] = compoId;
+    return true;
+}
+
+bool AiCommands::cmdCompositionMove(const QJsonObject &command, QJsonObject &result, QString &error)
+{
+    int compoId = -1;
+    if (!compositionAt(command, compoId, error)) {
+        return false;
+    }
+    std::shared_ptr<TimelineItemModel> timeline = currentTimeline(error);
+    int position = 0;
+    if (!resolveFrames(command, QStringLiteral("position"), QStringLiteral("position_seconds"), position, error)) {
+        return false;
+    }
+    int trackId = timeline->getCompositionTrackId(compoId);
+    if (command.contains(QStringLiteral("track_id"))) {
+        trackId = command.value(QStringLiteral("track_id")).toInt(-1);
+        if (!timeline->isTrack(trackId) || timeline->isAudioTrack(trackId)) {
+            error = QStringLiteral("track_id must be a video track (timeline_list)");
+            return false;
+        }
+    }
+    if (!timeline->requestCompositionMove(compoId, trackId, position, true, true)) {
+        error = QStringLiteral("could not move composition %1 to frame %2 on track %3 (another composition there, or a locked track); nothing changed")
+                    .arg(compoId)
+                    .arg(position)
+                    .arg(trackId);
+        return false;
+    }
+    describeComposition(timeline, compoId, result);
+    return true;
+}
+
+bool AiCommands::cmdCompositionResize(const QJsonObject &command, QJsonObject &result, QString &error)
+{
+    int compoId = -1;
+    if (!compositionAt(command, compoId, error)) {
+        return false;
+    }
+    std::shared_ptr<TimelineItemModel> timeline = currentTimeline(error);
+    int size = 0;
+    if (!resolveFrames(command, QStringLiteral("size"), QStringLiteral("size_seconds"), size, error)) {
+        return false;
+    }
+    if (size < 1) {
+        error = QStringLiteral("size must be at least one frame");
+        return false;
+    }
+    const bool right = command.value(QStringLiteral("from_right")).toBool(true);
+    const int reached = timeline->requestItemResize(compoId, size, right, true, -1, true);
+    if (reached < 0) {
+        error = QStringLiteral("could not resize composition %1 to %2 frames (it would overlap another composition, or the track is locked); nothing changed")
+                    .arg(compoId)
+                    .arg(size);
+        return false;
+    }
+    describeComposition(timeline, compoId, result);
+    return true;
+}
+
+bool AiCommands::cmdCompositionDelete(const QJsonObject &command, QJsonObject &result, QString &error)
+{
+    std::shared_ptr<TimelineItemModel> timeline = currentTimeline(error);
+    if (!timeline) {
+        return false;
+    }
+    const QJsonArray ids = command.value(QStringLiteral("composition_ids")).toArray();
+    if (ids.isEmpty()) {
+        error = QStringLiteral("composition_ids must be a non-empty array");
+        return false;
+    }
+    for (const QJsonValue &value : ids) {
+        if (!timeline->isComposition(value.toInt(-1))) {
+            error = QStringLiteral("%1 is not a composition; nothing was deleted").arg(value.toInt(-1));
+            return false;
+        }
+    }
+    return cmdClipDelete(QJsonObject{{QStringLiteral("clip_ids"), ids}}, result, error);
+}
+
 // ===========================================================================
 // guides
 // ===========================================================================
@@ -2492,6 +2709,159 @@ bool AiCommands::cmdGuideAdd(const QJsonObject &command, QJsonObject &result, QS
     }
     result[QStringLiteral("position")] = position;
     result[QStringLiteral("comment")] = comment;
+    return true;
+}
+
+// ---- guides (go after cmdGuideAdd) ----
+
+static QJsonObject guideEntry(const CommentedTime &marker, double fps)
+{
+    QJsonObject entry;
+    entry[QStringLiteral("position")] = marker.time().frames(fps);
+    entry[QStringLiteral("comment")] = marker.comment();
+    entry[QStringLiteral("category")] = marker.markerType();
+    if (marker.hasRange()) {
+        entry[QStringLiteral("duration")] = marker.duration().frames(fps);
+    }
+    return entry;
+}
+
+static bool guideCategoryValid(const QJsonValue &value, int &category, QString &error)
+{
+    category = value.toInt(-1);
+    if (!value.isDouble() || !pCore->markerTypes.contains(category)) {
+        QStringList known;
+        for (auto it = pCore->markerTypes.constBegin(); it != pCore->markerTypes.constEnd(); ++it) {
+            known << QStringLiteral("%1 (%2)").arg(it.key()).arg(it.value().displayName);
+        }
+        error = QStringLiteral("category must be one of: %1").arg(known.join(QStringLiteral(", ")));
+        return false;
+    }
+    return true;
+}
+
+bool AiCommands::cmdGuideList(const QJsonObject &, QJsonObject &result, QString &error)
+{
+    if (!currentDoc(error)) {
+        return false;
+    }
+    std::shared_ptr<MarkerListModel> guideModel = pCore->projectManager()->getGuideModel();
+    if (!guideModel) {
+        error = QStringLiteral("no guide model available");
+        return false;
+    }
+    const double fps = pCore->getCurrentFps();
+    QList<CommentedTime> markers = guideModel->getAllMarkers();
+    std::sort(markers.begin(), markers.end(), [](const CommentedTime &a, const CommentedTime &b) { return a.time() < b.time(); });
+    QJsonArray guides;
+    for (const CommentedTime &marker : std::as_const(markers)) {
+        guides << guideEntry(marker, fps);
+    }
+    QJsonArray categories;
+    for (auto it = pCore->markerTypes.constBegin(); it != pCore->markerTypes.constEnd(); ++it) {
+        categories << QJsonObject{{QStringLiteral("id"), it.key()},
+                                  {QStringLiteral("name"), it.value().displayName},
+                                  {QStringLiteral("color"), it.value().color.name()}};
+    }
+    result[QStringLiteral("guides")] = guides;
+    result[QStringLiteral("categories")] = categories;
+    return true;
+}
+
+bool AiCommands::cmdGuideEdit(const QJsonObject &command, QJsonObject &result, QString &error)
+{
+    if (!currentDoc(error)) {
+        return false;
+    }
+    std::shared_ptr<MarkerListModel> guideModel = pCore->projectManager()->getGuideModel();
+    if (!guideModel) {
+        error = QStringLiteral("no guide model available");
+        return false;
+    }
+    const double fps = pCore->getCurrentFps();
+    int position = 0;
+    if (!resolveFrames(command, QStringLiteral("position"), QStringLiteral("position_seconds"), position, error)) {
+        return false;
+    }
+    if (!guideModel->hasMarker(GenTime(position, fps))) {
+        error = QStringLiteral("no guide at frame %1 (guide_list lists them)").arg(position);
+        return false;
+    }
+    int newPosition = position;
+    if (command.contains(QStringLiteral("new_position")) || command.contains(QStringLiteral("new_position_seconds"))) {
+        if (!resolveFrames(command, QStringLiteral("new_position"), QStringLiteral("new_position_seconds"), newPosition, error)) {
+            return false;
+        }
+        if (newPosition != position && guideModel->hasMarker(GenTime(newPosition, fps))) {
+            error = QStringLiteral("a guide already exists at frame %1").arg(newPosition);
+            return false;
+        }
+    }
+    QString comment;
+    if (command.contains(QStringLiteral("comment"))) {
+        comment = command.value(QStringLiteral("comment")).toString();
+        if (comment.isEmpty()) {
+            // MarkerListModel::editMarker reads an empty comment as "keep it".
+            error = QStringLiteral("comment cannot be empty; Kdenlive keeps a guide's comment when given none");
+            return false;
+        }
+    }
+    int category = -1;
+    if (command.contains(QStringLiteral("category")) && !guideCategoryValid(command.value(QStringLiteral("category")), category, error)) {
+        return false;
+    }
+    if (newPosition == position && comment.isEmpty() && category == -1) {
+        error = QStringLiteral("give new_position, comment or category");
+        return false;
+    }
+    if (!guideModel->editMarker(GenTime(position, fps), GenTime(newPosition, fps), comment, category)) {
+        error = QStringLiteral("Kdenlive refused to edit the guide at frame %1").arg(position);
+        return false;
+    }
+    bool exists = false;
+    const CommentedTime now = guideModel->getMarker(GenTime(newPosition, fps), &exists);
+    result = guideEntry(now, fps);
+    return true;
+}
+
+bool AiCommands::cmdGuideDelete(const QJsonObject &command, QJsonObject &result, QString &error)
+{
+    if (!currentDoc(error)) {
+        return false;
+    }
+    std::shared_ptr<MarkerListModel> guideModel = pCore->projectManager()->getGuideModel();
+    if (!guideModel) {
+        error = QStringLiteral("no guide model available");
+        return false;
+    }
+    const double fps = pCore->getCurrentFps();
+    const QJsonArray positions = command.value(QStringLiteral("positions")).toArray();
+    if (positions.isEmpty()) {
+        error = QStringLiteral("positions must be a non-empty array of frames");
+        return false;
+    }
+    QList<int> frames;
+    for (const QJsonValue &value : positions) {
+        const int frame = value.toInt(-1);
+        if (!value.isDouble() || frame < 0 || !guideModel->hasMarker(GenTime(frame, fps))) {
+            error = QStringLiteral("no guide at frame %1; nothing was deleted").arg(value.toVariant().toString());
+            return false;
+        }
+        if (!frames.contains(frame)) {
+            frames << frame;
+        }
+    }
+    Fun undo = []() { return true; };
+    Fun redo = []() { return true; };
+    for (int frame : std::as_const(frames)) {
+        if (!guideModel->removeMarker(GenTime(frame, fps), undo, redo)) {
+            undo();
+            error = QStringLiteral("Kdenlive refused to delete the guide at frame %1; nothing was deleted").arg(frame);
+            return false;
+        }
+    }
+    pCore->pushUndo(undo, redo, frames.size() == 1 ? QStringLiteral("Delete guide") : QStringLiteral("Delete guides"));
+    result[QStringLiteral("deleted")] = int(frames.size());
     return true;
 }
 
@@ -2592,6 +2962,205 @@ bool AiCommands::cmdSubtitleList(const QJsonObject &, QJsonObject &result, QStri
         }
     }
     result[QStringLiteral("subtitles")] = entries;
+    return true;
+}
+
+// ---- subtitles (go after cmdSubtitleList) ----
+
+// The subtitle a command names by layer + start (what subtitle_list shows).
+static int subtitleAt(const std::shared_ptr<SubtitleModel> &subtitles, int layer, int start, QString &error)
+{
+    const int id = subtitles ? subtitles->getIdForStartPos(layer, GenTime(start, pCore->getCurrentFps())) : -1;
+    if (id < 0) {
+        error = QStringLiteral("no subtitle starts at frame %1 on layer %2 (subtitle_list lists them)").arg(start).arg(layer);
+    }
+    return id;
+}
+
+bool AiCommands::cmdSubtitleEdit(const QJsonObject &command, QJsonObject &result, QString &error)
+{
+    std::shared_ptr<TimelineItemModel> timeline = currentTimeline(error);
+    if (!timeline) {
+        return false;
+    }
+    std::shared_ptr<SubtitleModel> subtitles = timeline->getSubtitleModel();
+    const double fps = pCore->getCurrentFps();
+    const int layer = command.value(QStringLiteral("layer")).toInt(0);
+    int start = 0;
+    if (!resolveFrames(command, QStringLiteral("start"), QStringLiteral("start_seconds"), start, error)) {
+        return false;
+    }
+    const int id = subtitleAt(subtitles, layer, start, error);
+    if (id < 0) {
+        return false;
+    }
+    if (subtitles->isLocked()) {
+        error = QStringLiteral("the subtitle track is locked");
+        return false;
+    }
+    const SubtitleEvent event = subtitles->getSubtitle(layer, GenTime(start, fps));
+    const int end = event.endTime().frames(fps);
+    int newStart = start;
+    int newEnd = end;
+    int newLayer = layer;
+    QString newText = event.text();
+    bool any = false;
+    if (command.contains(QStringLiteral("new_start")) || command.contains(QStringLiteral("new_start_seconds"))) {
+        if (!resolveFrames(command, QStringLiteral("new_start"), QStringLiteral("new_start_seconds"), newStart, error)) {
+            return false;
+        }
+        // Moving keeps the length unless new_end is also given.
+        newEnd = newStart + (end - start);
+        any = true;
+    }
+    if (command.contains(QStringLiteral("new_end")) || command.contains(QStringLiteral("new_end_seconds"))) {
+        if (!resolveFrames(command, QStringLiteral("new_end"), QStringLiteral("new_end_seconds"), newEnd, error)) {
+            return false;
+        }
+        any = true;
+    }
+    if (command.contains(QStringLiteral("new_layer"))) {
+        newLayer = command.value(QStringLiteral("new_layer")).toInt(-1);
+        if (newLayer < 0 || newLayer > subtitles->getMaxLayer()) {
+            error = QStringLiteral("new_layer must be from 0 to %1").arg(subtitles->getMaxLayer());
+            return false;
+        }
+        any = true;
+    }
+    if (command.contains(QStringLiteral("text"))) {
+        newText = command.value(QStringLiteral("text")).toString();
+        any = true;
+    }
+    if (!any) {
+        error = QStringLiteral("give text, new_start, new_end or new_layer");
+        return false;
+    }
+    if (newEnd <= newStart) {
+        error = QStringLiteral("the subtitle would end (frame %1) before it starts (frame %2)").arg(newEnd).arg(newStart);
+        return false;
+    }
+    for (const auto &other : subtitles->getAllSubtitles()) {
+        if (other.first.first != newLayer || (other.first.first == layer && other.first.second.frames(fps) == start)) {
+            continue;
+        }
+        const int otherStart = other.first.second.frames(fps);
+        const int otherEnd = other.second.endTime().frames(fps);
+        if (newStart < otherEnd && otherStart < newEnd) {
+            error = QStringLiteral("a subtitle on layer %1 already covers frames %2-%3; nothing changed").arg(newLayer).arg(otherStart).arg(otherEnd);
+            return false;
+        }
+    }
+
+    // One undo step: text, then length (resizing the right edge keeps the
+    // start), then position and layer. Undo runs them in reverse.
+    Fun undo = []() { return true; };
+    Fun redo = []() { return true; };
+    if (newText != event.text()) {
+        const QString oldText = event.text();
+        Fun op = [subtitles, id, newText]() { return subtitles->editSubtitle(id, newText); };
+        Fun rev = [subtitles, id, oldText]() { return subtitles->editSubtitle(id, oldText); };
+        op();
+        UPDATE_UNDO_REDO_NOLOCK(op, rev, undo, redo);
+    }
+    if (newEnd - newStart != end - start) {
+        if (!subtitles->requestResize(id, newEnd - newStart, true, undo, redo, true)) {
+            undo();
+            error = QStringLiteral("Kdenlive refused to resize the subtitle; nothing changed");
+            return false;
+        }
+    }
+    if (newStart != start || newLayer != layer) {
+        Fun op = [subtitles, id, newLayer, newStart, fps]() { return subtitles->moveSubtitle(id, newLayer, GenTime(newStart, fps), true, true); };
+        Fun rev = [subtitles, id, layer, start, fps]() { return subtitles->moveSubtitle(id, layer, GenTime(start, fps), true, true); };
+        if (!op()) {
+            undo();
+            error = QStringLiteral("Kdenlive refused to move the subtitle; nothing changed");
+            return false;
+        }
+        UPDATE_UNDO_REDO_NOLOCK(op, rev, undo, redo);
+    }
+    const QPair<int, int> range = {qMin(start, newStart), qMax(end, newEnd)};
+    Fun refresh = [range]() {
+        pCore->invalidateRange(range);
+        pCore->refreshProjectRange(range);
+        return true;
+    };
+    refresh();
+    PUSH_LAMBDA(refresh, redo);
+    PUSH_LAMBDA(refresh, undo);
+    pCore->pushUndo(undo, redo, QStringLiteral("Edit subtitle"));
+    const SubtitleEvent now = subtitles->getSubtitle(newLayer, GenTime(newStart, fps));
+    result[QStringLiteral("layer")] = newLayer;
+    result[QStringLiteral("start")] = newStart;
+    result[QStringLiteral("end")] = now.endTime().frames(fps);
+    result[QStringLiteral("text")] = now.text();
+    return true;
+}
+
+bool AiCommands::cmdSubtitleDelete(const QJsonObject &command, QJsonObject &result, QString &error)
+{
+    std::shared_ptr<TimelineItemModel> timeline = currentTimeline(error);
+    if (!timeline) {
+        return false;
+    }
+    std::shared_ptr<SubtitleModel> subtitles = timeline->getSubtitleModel();
+    const double fps = pCore->getCurrentFps();
+    const QJsonArray items = command.value(QStringLiteral("subtitles")).toArray();
+    if (items.isEmpty()) {
+        error = QStringLiteral("subtitles must be a non-empty array of {layer, start}");
+        return false;
+    }
+    if (subtitles && subtitles->isLocked()) {
+        error = QStringLiteral("the subtitle track is locked");
+        return false;
+    }
+    struct Doomed
+    {
+        int id;
+        int layer;
+        int start;
+        SubtitleEvent event;
+    };
+    QList<Doomed> doomed;
+    for (const QJsonValue &value : items) {
+        const QJsonObject item = value.toObject();
+        const int layer = item.value(QStringLiteral("layer")).toInt(0);
+        int start = 0;
+        if (!resolveFrames(item, QStringLiteral("start"), QStringLiteral("start_seconds"), start, error)) {
+            return false;
+        }
+        const int id = subtitleAt(subtitles, layer, start, error);
+        if (id < 0) {
+            error += QStringLiteral("; nothing was deleted");
+            return false;
+        }
+        if (std::none_of(doomed.cbegin(), doomed.cend(), [id](const Doomed &d) { return d.id == id; })) {
+            doomed.append({id, layer, start, subtitles->getSubtitle(layer, GenTime(start, fps))});
+        }
+    }
+    Fun undo = []() { return true; };
+    Fun redo = []() { return true; };
+    for (const Doomed &d : std::as_const(doomed)) {
+        const int endFrame = d.event.endTime().frames(fps);
+        Fun op = [subtitles, d, endFrame]() {
+            const bool ok = subtitles->removeSubtitle(d.id);
+            pCore->refreshProjectRange({d.start, endFrame});
+            return ok;
+        };
+        Fun rev = [subtitles, d, endFrame, fps]() {
+            const bool ok = subtitles->addSubtitle(d.id, {d.layer, GenTime(d.start, fps)}, d.event);
+            pCore->refreshProjectRange({d.start, endFrame});
+            return ok;
+        };
+        if (!op()) {
+            undo();
+            error = QStringLiteral("Kdenlive refused to delete the subtitle at frame %1; nothing was deleted").arg(d.start);
+            return false;
+        }
+        UPDATE_UNDO_REDO_NOLOCK(op, rev, undo, redo);
+    }
+    pCore->pushUndo(undo, redo, doomed.size() == 1 ? QStringLiteral("Delete subtitle") : QStringLiteral("Delete subtitles"));
+    result[QStringLiteral("deleted")] = int(doomed.size());
     return true;
 }
 
@@ -2981,6 +3550,30 @@ QJsonObject objectSchema()
     return extra;
 }
 
+QJsonObject keyframeItemsSchema()
+{
+    QJsonObject key;
+    key[QStringLiteral("type")] = QStringLiteral("object");
+    QJsonObject props;
+    props[QStringLiteral("frame")] = QJsonObject{{QStringLiteral("type"), QStringLiteral("integer")},
+                                                 {QStringLiteral("description"), QStringLiteral("frames from the clip's first frame")}};
+    props[QStringLiteral("seconds")] = QJsonObject{{QStringLiteral("type"), QStringLiteral("number")},
+                                                   {QStringLiteral("description"), QStringLiteral("instead of frame")}};
+    props[QStringLiteral("value")] = QJsonObject{
+        {QStringLiteral("description"), QStringLiteral("a number, or for a rect \"x y w h opacity\", a point \"x y\", a color \"#RRGGBB\"")}};
+    QJsonArray typeNames;
+    for (const QString &n : keyframeTypeNames()) {
+        typeNames << n;
+    }
+    props[QStringLiteral("type")] = QJsonObject{{QStringLiteral("type"), QStringLiteral("string")},
+                                                {QStringLiteral("enum"), typeNames},
+                                                {QStringLiteral("description"), QStringLiteral("interpolation from this keyframe to the next (default linear)")}};
+    key[QStringLiteral("properties")] = props;
+    QJsonObject items;
+    items[QStringLiteral("items")] = key;
+    return items;
+}
+
 } // namespace
 
 // Every FieldSpec{...} below deliberately omits the trailing `extra` member
@@ -3140,36 +3733,20 @@ QJsonArray AiCommands::toolSpecs()
                        {"row", "integer", "row index from clip_effects", true},
                        {"params", "object", "parameter name -> value (number, string, or true/false for a bool)", true, objectSchema()}});
 
-    {
-        QJsonObject key;
-        key[QStringLiteral("type")] = QStringLiteral("object");
-        QJsonObject props;
-        props[QStringLiteral("frame")] = QJsonObject{{QStringLiteral("type"), QStringLiteral("integer")},
-                                                     {QStringLiteral("description"), QStringLiteral("frames from the clip's first frame")}};
-        props[QStringLiteral("seconds")] = QJsonObject{{QStringLiteral("type"), QStringLiteral("number")},
-                                                       {QStringLiteral("description"), QStringLiteral("instead of frame")}};
-        props[QStringLiteral("value")] = QJsonObject{
-            {QStringLiteral("description"), QStringLiteral("a number, or for a rect \"x y w h opacity\", a point \"x y\", a color \"#RRGGBB\"")}};
-        QJsonArray typeNames;
-        for (const QString &n : keyframeTypeNames()) {
-            typeNames << n;
-        }
-        props[QStringLiteral("type")] = QJsonObject{{QStringLiteral("type"), QStringLiteral("string")},
-                                                    {QStringLiteral("enum"), typeNames},
-                                                    {QStringLiteral("description"), QStringLiteral("interpolation from this keyframe to the next (default linear)")}};
-        key[QStringLiteral("properties")] = props;
-        QJsonObject items;
-        items[QStringLiteral("items")] = key;
-        tools << toolSpec("effect_keyframes",
-                          "Animate one parameter of an effect on a clip: replace its keyframes with the ones given, as "
-                          "one undo step. Frames count from the clip's first frame (0) and must lie inside the clip; "
-                          "before the first keyframe the parameter holds the first value. Values are checked like "
-                          "effect_set's. Returns the keyframes the effect now holds.",
-                          {{"clip_id", "integer", "id of the clip", true},
-                           {"row", "integer", "row index from clip_effects", true},
-                           {"param", "string", "parameter name (effect_params shows which are keyframable)", true},
-                           {"keyframes", "array", "[{frame|seconds, value, type}]", true, items}});
-    }
+    tools << toolSpec("effect_keyframes",
+                      "Animate one parameter of an effect on a clip: replace its keyframes with the ones given, as "
+                      "one undo step. Frames count from the clip's first frame (0) and must lie inside the clip; "
+                      "before the first keyframe the parameter holds the first value. Values are checked like "
+                      "effect_set's. Returns the keyframes the effect now holds.",
+                      {{"clip_id", "integer", "id of the clip", true},
+                       {"row", "integer", "row index from clip_effects", true},
+                       {"param", "string", "parameter name (effect_params shows which are keyframable)", true},
+                       {"keyframes", "array", "[{frame|seconds, value, type}]", true, keyframeItemsSchema()}});
+
+    tools << toolSpec("effect_move", "Move one effect to another row in its clip's effect stack (the top row applies first). One undo step.",
+                      {{"clip_id", "integer", "id of the clip", true},
+                       {"row", "integer", "the effect's row now", true},
+                       {"to_row", "integer", "the row it should end up in", true}});
 
     tools << toolSpec("effect_enable", "Turn one effect on a clip off or back on, keeping its settings. One undo step.",
                       {{"clip_id", "integer", "id of the clip", true},
@@ -3206,10 +3783,57 @@ QJsonArray AiCommands::toolSpecs()
 
     tools << toolSpec("composition_list", "Available composition/transition ids and names.", {});
 
+    tools << toolSpec("composition_params",
+                      "Every parameter of a composition on the timeline (id from timeline_list), described as "
+                      "effect_params describes an effect's, plus its track, position and duration. Keyframe frames "
+                      "count from the composition's first frame.",
+                      {{"composition_id", "integer", "id from timeline_list's compositions", true}});
+
+    tools << toolSpec("composition_set", "Change a composition's parameters as one undo step, checked as effect_set checks them.",
+                      {{"composition_id", "integer", "id from timeline_list's compositions", true},
+                       {"params", "object", "parameter name -> value", true, objectSchema()}});
+
+    tools << toolSpec("composition_keyframes",
+                      "Animate one parameter of a composition (e.g. the Transform composition's rect, for a "
+                      "picture-in-picture move): replace its keyframes, one undo step, as effect_keyframes does.",
+                      {{"composition_id", "integer", "id from timeline_list's compositions", true},
+                       {"param", "string", "parameter name (composition_params shows which are keyframable)", true},
+                       {"keyframes", "array", "[{frame|seconds, value, type}]", true, keyframeItemsSchema()}});
+
+    tools << toolSpec("composition_move", "Move a composition to another position, and optionally another video track. One undo step.",
+                      {{"composition_id", "integer", "id from timeline_list's compositions", true},
+                       {"position", "integer", "frame to move it to"},
+                       {"position_seconds", "number", "position in seconds, instead of position"},
+                       {"track_id", "integer", "a video track to move it to; default its own"}});
+
+    tools << toolSpec("composition_resize", "Change a composition's length from its right (default) or left edge. One undo step.",
+                      {{"composition_id", "integer", "id from timeline_list's compositions", true},
+                       {"size", "integer", "the new length in frames"},
+                       {"size_seconds", "number", "the new length in seconds, instead of size"},
+                       {"from_right", "boolean", "move the right edge (default true); false moves the left edge"}});
+
+    tools << toolSpec("composition_delete", "Delete compositions. All or nothing, one undo step; an id that is a clip is an error.",
+                      {{"composition_ids", "array", "ids from timeline_list's compositions", true, arrayOf("integer")}});
+
     tools << toolSpec("guide_add", "Add a guide (marker) on the timeline. A position that already has one is an error.",
                       {{"position", "integer", "frame position"},
                        {"position_seconds", "number", "position in seconds, instead of position"},
                        {"comment", "string", "guide text"}});
+
+    tools << toolSpec("guide_list", "Every timeline guide in order: position, comment, category; and the guide categories (id, name, color).", {});
+
+    tools << toolSpec("guide_edit",
+                      "Move, rename or recategorise the guide at position. One undo step. A comment cannot be "
+                      "emptied (Kdenlive keeps the old one when given none).",
+                      {{"position", "integer", "the guide's frame now"},
+                       {"position_seconds", "number", "instead of position"},
+                       {"new_position", "integer", "frame to move it to; must be free"},
+                       {"new_position_seconds", "number", "instead of new_position"},
+                       {"comment", "string", "new text"},
+                       {"category", "integer", "a category id from guide_list"}});
+
+    tools << toolSpec("guide_delete", "Delete the guides at these frames. All or nothing, one undo step.",
+                      {{"positions", "array", "frames of the guides", true, arrayOf("integer")}});
 
     tools << toolSpec("subtitle_add", "Add a subtitle entry. Refused if it overlaps another on the same layer.",
                       {{"start", "integer", "start frame"},
@@ -3220,6 +3844,23 @@ QJsonArray AiCommands::toolSpecs()
                        {"layer", "integer", "subtitle layer, default 0; must be an existing layer"}});
 
     tools << toolSpec("subtitle_list", "Every subtitle entry: layer, start, end (frames), text.", {});
+
+    tools << toolSpec("subtitle_edit",
+                      "Change the subtitle that starts at start on layer: its text, start (the length is kept unless "
+                      "new_end is given), end, or layer. Everything is checked first (no overlap on the target "
+                      "layer); one undo step.",
+                      {{"start", "integer", "the subtitle's start frame now"},
+                       {"start_seconds", "number", "instead of start"},
+                       {"layer", "integer", "its layer now, default 0"},
+                       {"text", "string", "new text"},
+                       {"new_start", "integer", "new start frame"},
+                       {"new_start_seconds", "number", "instead of new_start"},
+                       {"new_end", "integer", "new end frame"},
+                       {"new_end_seconds", "number", "instead of new_end"},
+                       {"new_layer", "integer", "move it to this existing layer"}});
+
+    tools << toolSpec("subtitle_delete", "Delete subtitles, each named by {layer, start}. All or nothing, one undo step.",
+                      {{"subtitles", "array", "[{layer (default 0), start | start_seconds}]", true, arrayOfObjects()}});
 
     tools << toolSpec("monitor_seek", "Move the project monitor's playhead to a frame.",
                       {{"position", "integer", "frame position"}, {"position_seconds", "number", "position in seconds, instead of position"}});

@@ -42,6 +42,26 @@ MUTANTS = {
          "        if (paramRange(model, idx, min, max) && (number < min - 1e-9 || number > max + 1e-9)) {",
          "        if (false) {"),
     ],
+    "2": [
+        ("effect-move-off-by-one", AI,
+         "        const int dest = toRow > row ? toRow + 1 : toRow;", "        const int dest = toRow;"),
+        ("subtitle-edit-overlap-unchecked", AI,
+         "        if (newStart < otherEnd && otherStart < newEnd) {", "        if (false) {"),
+        ("subtitle-edit-length-ignored", AI,
+         "    if (newEnd - newStart != end - start) {", "    if (false) {"),
+        ("subtitle-delete-not-atomic", AI,
+         "            error += QStringLiteral(\"; nothing was deleted\");\n            return false;", "            continue;"),
+        ("subtitle-delete-undo-loses-text", AI,
+         "subtitles->addSubtitle(d.id, {d.layer, GenTime(d.start, fps)}, d.event);",
+         "subtitles->addSubtitle(d.id, {d.layer, GenTime(d.start, fps)}, SubtitleEvent(true, d.event.endTime(), QString(), QString(), 0, 0, 0, QString(), QString()));"),
+        ("composition-delete-accepts-clips", AI,
+         "        if (!timeline->isComposition(value.toInt(-1))) {", "        if (false) {"),
+        ("guide-edit-occupied-unchecked", AI,
+         "        if (newPosition != position && guideModel->hasMarker(GenTime(newPosition, fps))) {", "        if (false) {"),
+        ("composition-keyframes-on-nothing", AI,
+         "    if (!applyKeyframes(model, command, result, error)) {\n        return false;\n    }\n    result[QStringLiteral(\"composition_id\")] = compoId;",
+         "    result[QStringLiteral(\"composition_id\")] = compoId;"),
+    ],
 }
 
 
