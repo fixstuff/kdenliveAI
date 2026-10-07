@@ -99,6 +99,15 @@ void TaskManager::discardJobs(const ObjectId &owner, AbstractTask::JOBTYPE type,
     while (ix >= 0) {
         AbstractTask *t = taskList.at(ix);
         AbstractTask::JOBTYPE taskType = t->m_type;
+        // kdenliveAI: tasks are filed by bare item id, and a timeline clip and
+        // a bin clip can share one. Discarding a timeline clip's jobs (as
+        // every clip deletion does) cancelled the unrelated bin clip's load,
+        // whose abort then deadlocked against the deleting thread (seen
+        // 2026-10-07). Only the owner's own kind of task is touched.
+        if (t->ownerId().type != owner.type) {
+            ix--;
+            continue;
+        }
         // If so, then just add ourselves to be notified upon completion.
         if (exceptions.contains(taskType) || t->isCanceled()) {
             // Don't abort
@@ -192,15 +201,19 @@ void TaskManager::discardJob(const ObjectId &owner, const QUuid &uuid)
 bool TaskManager::hasPendingJob(const ObjectId &owner, AbstractTask::JOBTYPE type) const
 {
     QReadLocker lk(&m_tasksListLock);
-    if (type == AbstractTask::NOJOBTYPE) {
-        // Check for any kind of job for this clip
-        return m_taskList.find(owner.itemId) != m_taskList.end();
-    }
     if (m_taskList.find(owner.itemId) == m_taskList.end()) {
         return false;
     }
+    // Same item id, same kind of owner (see discardJobs).
     std::vector<AbstractTask *> taskList = m_taskList.at(owner.itemId);
     for (AbstractTask *t : taskList) {
+        if (t->ownerId().type != owner.type) {
+            continue;
+        }
+        if (type == AbstractTask::NOJOBTYPE) {
+            // Any kind of job for this clip
+            return true;
+        }
         if (type == t->m_type && t->m_progress < 100 && !t->m_isCanceled) {
             return true;
         }

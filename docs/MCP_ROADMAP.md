@@ -218,9 +218,16 @@ read off the pixels.
 
 ## Still open after the phases (in the order they will be taken)
 
-1. **Engine fix for the delete-while-loading deadlock** (phase 7): make
-   `ClipLoadTask::abort` not take ProjectItemModel's lock while a deletion
-   holds it, so the GUI cannot hang either.
+1. **Engine fix for the delete-while-loading deadlock** (phase 7): root
+   cause found and fixed. TaskManager files tasks by bare item id, and a
+   timeline clip and a bin clip can share one. So deleting timeline clip N
+   cancelled bin clip N's load, and its abort then blocked the main thread
+   (BlockingQueuedConnection, and the model lock). TaskManager now touches
+   only the owner's own kind of task (`discardJobs`, `hasPendingJob`).
+   Deterministic test P7b: deleting timeline clip 5 while bin clip 5 reloads
+   hangs the unfixed app every time. Still guarded by bin_delete's idle wait:
+   deleting a bin clip during its own load (same owner), where abort still
+   needs the lock the deletion holds.
 2. **Parameters not yet writable** (phase 1): the rotoscoping spline (a
    drawn mask), and the fake rect/point parameters (one widget over several
    MLT properties).

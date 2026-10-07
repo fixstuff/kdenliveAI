@@ -170,6 +170,11 @@ MUTANTS["10track"] = [
     ("analyse-short-range", AI, "        out = in + pCore->getItemDuration(owner);", "        out = in + 10;"),
 ]
 
+MUTANTS["7b"] = [
+    ("discard-any-owner-kind", "src/jobs/taskmanager.cpp",
+     "        if (t->ownerId().type != owner.type) {\n            ix--;\n            continue;\n        }\n", ""),
+]
+
 MUTANTS["12"] = [
     ("no-input-blocker", AI, "    const UserInputBlocker blockInput;\n", ""),
 ]

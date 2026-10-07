@@ -1296,8 +1296,46 @@ def phase10track(c, r, shots, out, media_dir):
     expect_error(r, P + "an effect with nothing to analyse", lambda: c.call("effect_analyse", {"clip_id": clip, "row": 1}), "nothing to analyse")
     expect_error(r, P + "a bad rect", lambda: c.call("effect_analyse", {"clip_id": clip, "row": 0, "rect": "1 2 3"}), "x y width height")
 
+# ---------------------------------------------------------------------------
+# Phase 7b: a timeline clip's deletion leaves another bin clip's jobs alone
+# ---------------------------------------------------------------------------
 
-PHASES = {"1": phase1, "2": phase2, "3": phase3, "3b": phase3b, "4": phase4, "5": phase5, "6": phase6, "7": phase7, "8": phase8, "9": phase9, "10": phase10, "10fx": phase10fx, "10track": phase10track, "12": phase12}
+def phase7b(c, r, shots, out, media_dir):
+    P = "P7b."
+    c.call("project_new", {"width": 640, "height": 360, "fps": 25, "discard_changes": True})
+    v = video_track(c)
+    c.call("bin_add", {"paths": [str(media_dir / "clip1.mp4")]})
+    c.call("bin_add", {"paths": [str(media_dir / "clip2.mp4")]})
+    ids = {cl["path"].rsplit("/", 1)[-1]: cl["id"] for cl in c.call("bin_list")["clips"] if cl.get("path")}
+    timeline_clip = c.call("clip_insert", {"bin_id": ids["clip1.mp4"], "track_id": v, "position": 0})["clip_id"]
+    # Tasks are filed by bare id: this needs the timeline clip and clip2's
+    # bin entry to share a number (they do in a fresh project: both 5).
+    if str(timeline_clip) != str(ids["clip2.mp4"]):
+        r.ok(P + "skipped: ids do not collide here", f"timeline clip {timeline_clip}, clip2 bin id {ids['clip2.mp4']}")
+        return
+    c.call("bin_clip_set", {"bin_id": ids["clip2.mp4"], "video": False})
+    # undo starts clip2's reload in the background; the delete follows at once.
+    started = time.time()
+    try:
+        res = c.call("batch", {"commands": [{"action": "undo"}, {"action": "clip_delete", "clip_ids": [timeline_clip]}]})
+        ok = True
+    except Exception as e:  # noqa: BLE001 - a deadlock shows up as a timeout
+        res = {"error": f"{type(e).__name__}: {e}"}
+        ok = False
+    r.check(P + "deleting timeline clip N while bin clip N reloads does not hang", ok and time.time() - started < 30,
+            json.dumps(res)[:300])
+    deadline = time.time() + 15
+    info = {}
+    while time.time() < deadline:
+        info = c.call("bin_clip_info", {"bin_id": ids["clip2.mp4"]})
+        if info.get("video_enabled"):
+            break
+        time.sleep(0.5)
+    r.check(P + "and bin clip N's reload finished (video back on, not marked missing)", info.get("video_enabled") is True,
+            json.dumps(info)[:300])
+
+
+PHASES = {"1": phase1, "2": phase2, "3": phase3, "3b": phase3b, "4": phase4, "5": phase5, "6": phase6, "7": phase7, "7b": phase7b, "8": phase8, "9": phase9, "10": phase10, "10fx": phase10fx, "10track": phase10track, "12": phase12}
 
 
 def main():
