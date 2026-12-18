@@ -1,5 +1,9 @@
 # kdenliveAI
 
+> **Shared as-is.** This is published so the work stays available to anyone who
+> finds it useful. It is not actively maintained: issues and pull requests may go
+> unanswered, and it comes with no warranty (see the license).
+
 A fork of [Kdenlive](https://kdenlive.org) that adds an MCP
 ([Model Context Protocol](https://modelcontextprotocol.io)) server inside the
 application, so AI assistants can drive the editor.
