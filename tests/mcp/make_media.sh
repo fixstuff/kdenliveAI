@@ -1,6 +1,6 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
-# SPDX-FileCopyrightText: 2026 kdenliveAI contributors
+# SPDX-FileCopyrightText: 2026 James Belcher (fixstuff)
 #
 # Test media for tests/mcp/e2e.py. Usage: make_media.sh DEST_DIR
 set -eu

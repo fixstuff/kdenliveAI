@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
-# SPDX-FileCopyrightText: 2026 kdenliveAI contributors
+# SPDX-FileCopyrightText: 2026 James Belcher (fixstuff)
 """
 Mutation proof for the feature tests: each mutant breaks the code on purpose,
 and the suite must FAIL on it. A mutant that survives means a test that does

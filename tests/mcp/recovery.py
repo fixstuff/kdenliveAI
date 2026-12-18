@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
-# SPDX-FileCopyrightText: 2026 kdenliveAI contributors
+# SPDX-FileCopyrightText: 2026 James Belcher (fixstuff)
 """
 Crash-recovery and missing-media test of the Kdenlive MCP server: no Kdenlive
 prompt may stall the command channel, and looking for an autosave must never

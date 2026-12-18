@@ -1,6 +1,6 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
-# SPDX-FileCopyrightText: 2026 kdenliveAI contributors
+# SPDX-FileCopyrightText: 2026 James Belcher (fixstuff)
 #
 # Runs tests/mcp/e2e.py (or, with SUITE=features, tests/mcp/features.py)
 # against a fully headless, INSTALLED Kdenlive.

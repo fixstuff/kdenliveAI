@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
-# SPDX-FileCopyrightText: 2026 kdenliveAI contributors
+# SPDX-FileCopyrightText: 2026 James Belcher (fixstuff)
 """
 Tests for the tools added by docs/MCP_ROADMAP.md, one section per phase,
 against a REAL running instance. Run it headless:
