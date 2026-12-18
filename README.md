@@ -42,8 +42,7 @@ in frames, and most of them also take a `*_seconds` form.
 | Many edits in one call | `batch` |
 
 What each tool does, its rules and its limits are in
-[docs/MCP.md](docs/MCP.md). The feature roadmap is in
-[docs/MCP_ROADMAP.md](docs/MCP_ROADMAP.md).
+[docs/MCP.md](docs/MCP.md).
 
 ## Screenshots
 

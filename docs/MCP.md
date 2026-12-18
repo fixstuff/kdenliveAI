@@ -327,8 +327,8 @@ is currently undone, so a build pass gone wrong can be walked back precisely.
   build a project, assemble a timeline, cut/move/delete, fades and volume,
   a composition, a title and a subtitle, screenshots, a render (with its
   audio levels measured, not just its streams), undo/redo, save and reopen
-- `tests/mcp/features.py` — the tools added by `docs/MCP_ROADMAP.md`, one
-  section per phase; reads every result back from the model and measures
+- `tests/mcp/features.py` — the later tools (effects, keyframes, markers,
+  speech-to-text and the rest), one section per phase; reads every result back from the model and measures
   the rendered frames (`SUITE=features run_headless.sh WORKDIR`)
 - `tests/mcp/mutate.py SCRATCH PHASE` — the mutation proof for a phase:
   breaks the code on purpose, installs to a scratch prefix, and the suite
